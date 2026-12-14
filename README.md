@@ -3,6 +3,54 @@
 Currently supports reading and writing the SBR and booting the card in host
 boot mode.
 
+## SAS3 support (experimental, untested on hardware)
+
+This branch adds SBR read/write support for SAS3 chips: SAS3004/3008/3108 in
+both MPT (IT/IR, device IDs 0x0090-0x009F) and MegaRAID (0x005D, 0x005F)
+personalities, plus the SAS3216/3224/3316/3324 family (0x00C0-0x00CF, 0x0052,
+0x0053). That covers e.g. LSI 9300/9311/9341/9361, Dell HBA330/H330, Fujitsu
+PRAID CP400i/EP4x0i and Lenovo N2215/M1215.
+
+The register layout is picked from the PCI device ID. SAS3 uses the same
+diag unlock, DIAG_RW and DCR windows and the same bit-banged I2C block as
+SAS2, but at different addresses:
+
+| | SAS2 | SAS3 |
+|---|---|---|
+| DCR: I2C bus select (bit 23) | 0x307 | 0xE007 |
+| DCR: SBR config (EEPROM address/type) | 0x340 | 0xE040 |
+| I2C block (DIAG_RW address high:low) | 0x00:C2100000 | 0x60:C2100000 |
+| EEPROM addressing | 8 or 16-bit, from SBR config bit 3 | always 16-bit |
+
+These values come from reverse engineering the SAS3 build of MegaRec
+(`megarec.exe`, the DOS tool Broadcom ships for SBR recovery), which uses this
+layout for the same set of device IDs. They have **not** been confirmed on a
+real card yet. Start with `info` and `readsbr`, and compare the dump with a
+known SBR for your card before you ever run `writesbr`. If `readsbr` fails
+with `I2C controller reset timed out`, the layout is wrong for that chip:
+stop there.
+
+You can force the layout with `LSIREC_GEN=2` or `LSIREC_GEN=3`, for example
+for a card whose SBR already changed its PCI device ID.
+
+SAS3.5 and newer chips (SAS34xx/35xx/38xx, Ventura/Aero MegaRAID) are refused:
+MegaRec's SAS3 path does not cover them, their layout is unknown, and they only
+run signed firmware anyway. `halt`/`hostboot` have only been tested on SAS2008.
+
+Other changes in this branch:
+
+* The memory BAR is found from sysfs (first memory resource, like the Linux
+  drivers) instead of assuming `resource1`.
+* `readsbr <file> [256|512]` reads 512-byte SBRs too (16-bit EEPROMs only).
+* `writesbr` accepts 256 or 512-byte files, refuses anything else before
+  touching the bus, and reads the EEPROM back to verify.
+* The I2C controller reset wait times out instead of hanging forever.
+* Builds on non-x86 Linux (no `PAGE_SHIFT` from `sys/user.h`).
+* `make test` runs `tests/sim.c`, which builds lsirec against a register-level
+  model of the chip, I2C bus and EEPROM. It checks the protocol and the
+  per-generation addresses as understood above; it is not a substitute for
+  a hardware test.
+
 Use [lsiutil](https://github.com/exactassembly/meta-xa-stm/blob/master/recipes-support/lsiutil/files/)
 to crossflash between IT/IR firmwares from Linux, without vendor/product ID
 restrictions.

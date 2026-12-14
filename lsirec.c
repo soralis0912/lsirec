@@ -1,11 +1,11 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/errno.h>
-#include <sys/user.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -53,8 +53,20 @@
 #define MR_DIAG                     0xf8
 #define MR_WRSEQ                    0xfc
 
-#define DCR_I2C_SELECT          0x307
-#define DCR_SBR_CONFIG          0x340
+// DCR addresses differ between generations. The SAS3 values come from the
+// SAS3 build of MegaRec (megarec.exe), which drives the same I2C block.
+#define DCR_I2C_SELECT_SAS2     0x307
+#define DCR_SBR_CONFIG_SAS2     0x340
+#define DCR_I2C_SELECT_SAS3     0xE007
+#define DCR_SBR_CONFIG_SAS3     0xE040
+
+#define DCR_I2C_SELECT_ENABLE   0x800000
+#define DCR_SBR_CONFIG_ADDR54   0x02
+#define DCR_SBR_CONFIG_16BIT    0x08
+
+// On SAS3 the I2C block sits at 0x60_C2100000 in the chip address space
+#define CHIP_ADDR_HIGH_SAS2     0x00
+#define CHIP_ADDR_HIGH_SAS3     0x60
 
 #define CHIP_I2C_BASE           0xC2100000
 #define CHIP_I2C_PINS           (CHIP_I2C_BASE + 0x20)
@@ -69,10 +81,33 @@
 
 #define HCDW_SIZE 0x200000
 
+#ifndef SYSFS_PCI_DEVICES
+#define SYSFS_PCI_DEVICES       "/sys/bus/pci/devices"
+#endif
+
+#define SBR_SIZE_DEFAULT        256
+#define SBR_SIZE_MAX            512
+
+#define PCI_VENDOR_LSI          0x1000
+#define IORESOURCE_MEM          0x00000200
+
+enum lsi_gen {
+    LSI_GEN_SAS2 = 2,
+    LSI_GEN_SAS3 = 3,
+};
+
 typedef struct {
     char pci_id[16];
 
-    void *bar1;
+    void *regs;
+    int bar_index;
+
+    uint16_t vendor;
+    uint16_t device;
+    enum lsi_gen gen;
+    uint32_t dcr_i2c_select;
+    uint32_t dcr_sbr_config;
+    uint32_t chip_addr_high;
 
     void *hcdw;
 
@@ -86,26 +121,39 @@ typedef struct {
     uint32_t r_rw_addr_high;
 } lsi_dev_t;
 
+#ifdef LSIREC_SIM
+// tests/sim.c provides a register-level model of the chip
+static uint32_t sim_read32(uint32_t offset);
+static void sim_write32(uint32_t offset, uint32_t data);
+#endif
+
 static uint32_t read32(lsi_dev_t *d, uint32_t offset)
 {
-    return *(volatile uint32_t *)(d->bar1 + offset);
+#ifdef LSIREC_SIM
+    return sim_read32(offset);
+#endif
+    return *(volatile uint32_t *)(d->regs + offset);
 }
 
 static void write32(lsi_dev_t *d, uint32_t offset, uint32_t data)
 {
-    *(volatile uint32_t *)(d->bar1 + offset) = data;
+#ifdef LSIREC_SIM
+    sim_write32(offset, data);
+    return;
+#endif
+    *(volatile uint32_t *)(d->regs + offset) = data;
 }
 
 static uint32_t chip_read32(lsi_dev_t *d, uint32_t offset)
 {
-    write32(d, d->r_rw_addr_high, 0);
+    write32(d, d->r_rw_addr_high, d->chip_addr_high);
     write32(d, d->r_rw_addr_low, offset);
     return read32(d, d->r_rw_data);
 }
 
 static void chip_write32(lsi_dev_t *d, uint32_t offset, uint32_t data)
 {
-    write32(d, d->r_rw_addr_high, 0);
+    write32(d, d->r_rw_addr_high, d->chip_addr_high);
     write32(d, d->r_rw_addr_low, offset);
     write32(d, d->r_rw_data, data);
 }
@@ -191,9 +239,138 @@ megaraid:
     return -1;
 }
 
+static int read_sysfs_hex(const char *pci_id, const char *name, unsigned long *out)
+{
+    char path[128], buf[32];
+
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/%s", pci_id, name);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        return -1;
+    }
+    if (!fgets(buf, sizeof(buf), f)) {
+        fclose(f);
+        fprintf(stderr, "%s: read failed\n", path);
+        return -1;
+    }
+    fclose(f);
+    *out = strtoul(buf, NULL, 16);
+    return 0;
+}
+
+// Linux drivers (mpt3sas, megaraid_sas) use the first memory BAR. That is
+// BAR1 on SAS2008/SAS3008 (BAR0 is I/O), but not on every chip, so look it
+// up instead of hardcoding resource1.
+static int find_mem_bar(const char *pci_id)
+{
+    char path[128];
+    unsigned long long start, end, flags;
+    int index = 0, found = -1;
+
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/resource", pci_id);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        return -1;
+    }
+    while (index < 6 &&
+           fscanf(f, "%llx %llx %llx", &start, &end, &flags) == 3) {
+        if ((flags & IORESOURCE_MEM) && end > start) {
+            found = index;
+            break;
+        }
+        index++;
+    }
+    fclose(f);
+
+    if (found < 0)
+        fprintf(stderr, "No memory BAR found for %s\n", pci_id);
+    return found;
+}
+
+static int is_sas3_device(uint16_t device)
+{
+    // Same set as the SAS3 code path of MegaRec: SAS3108/3008/3004 (MPT and
+    // MegaRAID personalities) and the SAS3216/3224/3316/3324 family.
+    if (device >= 0x0090 && device <= 0x009f)
+        return 1;
+    if (device >= 0x00c0 && device <= 0x00cf)
+        return 1;
+    switch (device) {
+    case 0x0052:
+    case 0x0053:
+    case 0x005d:
+    case 0x005f:
+        return 1;
+    }
+    return 0;
+}
+
+static int is_sas35_device(uint16_t device)
+{
+    // SAS3.5 and newer: SAS34xx/35xx/36xx/37xx/38xx/39xx in MPT mode
+    // (incl. the 0xE0-0xEF secure/tampered IDs) and the Ventura/Aero
+    // MegaRAID IDs. MegaRec's SAS3 path does not cover them, the register
+    // layout is unknown, and they only run signed firmware anyway.
+    if (device >= 0x00a0 && device <= 0x00af)
+        return 1;
+    if (device >= 0x00d0 && device <= 0x00d2)
+        return 1;
+    if (device >= 0x00e0 && device <= 0x00ef)
+        return 1;
+    if (device >= 0x0014 && device <= 0x001c)
+        return 1;
+    if (device >= 0x10e0 && device <= 0x10e7)
+        return 1;
+    return 0;
+}
+
+static int lsi_select_gen(lsi_dev_t *d)
+{
+    const char *force = getenv("LSIREC_GEN");
+
+    if (force && *force) {
+        if (!strcmp(force, "2") || !strcmp(force, "sas2")) {
+            d->gen = LSI_GEN_SAS2;
+        } else if (!strcmp(force, "3") || !strcmp(force, "sas3")) {
+            d->gen = LSI_GEN_SAS3;
+        } else {
+            fprintf(stderr, "LSIREC_GEN must be 2 or 3\n");
+            return -1;
+        }
+        printf("Chip generation forced to SAS%d by LSIREC_GEN\n", d->gen);
+    } else if (d->vendor != PCI_VENDOR_LSI) {
+        fprintf(stderr, "Not an LSI device (vendor %04x). Set LSIREC_GEN=2 "
+                "or LSIREC_GEN=3 to override.\n", d->vendor);
+        return -1;
+    } else if (is_sas3_device(d->device)) {
+        d->gen = LSI_GEN_SAS3;
+    } else if (is_sas35_device(d->device)) {
+        fprintf(stderr, "Device %04x is a SAS3.5 (or newer) chip, which is "
+                "not supported.\n", d->device);
+        return -1;
+    } else {
+        d->gen = LSI_GEN_SAS2;
+    }
+
+    if (d->gen == LSI_GEN_SAS3) {
+        d->dcr_i2c_select = DCR_I2C_SELECT_SAS3;
+        d->dcr_sbr_config = DCR_SBR_CONFIG_SAS3;
+        d->chip_addr_high = CHIP_ADDR_HIGH_SAS3;
+    } else {
+        d->dcr_i2c_select = DCR_I2C_SELECT_SAS2;
+        d->dcr_sbr_config = DCR_SBR_CONFIG_SAS2;
+        d->chip_addr_high = CHIP_ADDR_HIGH_SAS2;
+    }
+
+    return 0;
+}
+
 static int lsi_open(const char *pci_id, lsi_dev_t *d)
 {
     char path[128];
+    unsigned long val;
 
     memset(d, 0, sizeof(*d));
 
@@ -202,18 +379,37 @@ static int lsi_open(const char *pci_id, lsi_dev_t *d)
 
     strcpy(d->pci_id, pci_id);
 
-    sprintf(path, "/sys/bus/pci/devices/%s/resource1", pci_id);
+    if (read_sysfs_hex(pci_id, "vendor", &val) < 0)
+        return -1;
+    d->vendor = val;
+    if (read_sysfs_hex(pci_id, "device", &val) < 0)
+        return -1;
+    d->device = val;
+
+    if (lsi_select_gen(d) < 0)
+        return -1;
+
+    d->bar_index = find_mem_bar(pci_id);
+    if (d->bar_index < 0)
+        return -1;
+
+    printf("PCI %04x:%04x, SAS%d register layout, BAR%d\n",
+           d->vendor, d->device, d->gen, d->bar_index);
+
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/resource%d",
+             pci_id, d->bar_index);
 
     int fd = open(path, O_RDWR);
     if (fd < 0) {
-        perror("open bar1");
+        perror("open bar");
         return fd;
     }
 
-    d->bar1 = mmap(NULL, 0x1000, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    d->regs = mmap(NULL, 0x1000, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
 
-    if (d->bar1 == MAP_FAILED) {
-        perror("mmap bar1");
+    if (d->regs == MAP_FAILED) {
+        perror("mmap bar");
+        close(fd);
         return -1;
     }
 
@@ -274,7 +470,9 @@ static int lsi_setup_hcdw(lsi_dev_t *d)
         perror("open /proc/self/pagemap");
         return fd;
     }
-    if (lseek(fd, ((uintptr_t)d->hcdw) >> (PAGE_SHIFT - 3), SEEK_SET) < 0) {
+    // sys/user.h only defines PAGE_SHIFT on x86
+    int page_shift = __builtin_ctzl(sysconf(_SC_PAGESIZE));
+    if (lseek(fd, ((uintptr_t)d->hcdw) >> (page_shift - 3), SEEK_SET) < 0) {
         perror("lseek /proc/self/pagemap");
         return -1;
     }
@@ -285,7 +483,7 @@ static int lsi_setup_hcdw(lsi_dev_t *d)
     }
     close(fd);
 
-    phys = (phys & ((1ULL<<55) - 1)) << PAGE_SHIFT;
+    phys = (phys & ((1ULL<<55) - 1)) << page_shift;
 
     printf("HCDW physical: 0x%lx\n", phys);
 
@@ -495,32 +693,47 @@ static uint8_t i2c_getbyte(lsi_dev_t *d)
     return val;
 }
 
+static int lsi_i2c_reset(lsi_dev_t *d)
+{
+    chip_write32(d, CHIP_I2C_RESET, 1);
+    for (int i = 0; i < 10000; i++) {
+        if (!(chip_read32(d, CHIP_I2C_RESET) & 1))
+            return 0;
+        i2c_delay(d);
+    }
+    // Reading back all-ones usually means the I2C block is not at this
+    // address, i.e. the wrong register layout for this chip.
+    fprintf(stderr, "I2C controller reset timed out (read 0x%08x)\n",
+            chip_read32(d, CHIP_I2C_RESET));
+    return -1;
+}
+
 static int lsi_i2c_init(lsi_dev_t *d)
 {
     uint32_t val;
 
-    val = dcr_read32(d, DCR_SBR_CONFIG);
-    if (val & 2) {
+    val = dcr_read32(d, d->dcr_sbr_config);
+    if (val & DCR_SBR_CONFIG_ADDR54) {
         d->sbr_addr = 0x54;
     } else {
         d->sbr_addr = 0x50;
     }
     printf("Using I2C address 0x%02x\n", d->sbr_addr);
-    if (val & 8) {
+    // MegaRec always uses 16-bit addressing on SAS3, without looking at the
+    // config bit.
+    if (d->gen == LSI_GEN_SAS3 || (val & DCR_SBR_CONFIG_16BIT)) {
         d->eep_type = EEPROM_TYPE_16BIT;
     } else {
         d->eep_type = EEPROM_TYPE_8BIT;
     }
     printf("Using EEPROM type %d\n", d->eep_type);
 
-    chip_write32(d, CHIP_I2C_RESET, 1);
-    do {
-        i2c_delay(d);
-    } while (chip_read32(d, CHIP_I2C_RESET) & 1);
+    if (lsi_i2c_reset(d) < 0)
+        return -1;
 
-    val = dcr_read32(d, DCR_I2C_SELECT);
-    val |= 0x800000;
-    dcr_write32(d, DCR_I2C_SELECT, val);
+    val = dcr_read32(d, d->dcr_i2c_select);
+    val |= DCR_I2C_SELECT_ENABLE;
+    dcr_write32(d, d->dcr_i2c_select, val);
 
     // Make sure things are reset
     for (int i = 0; i < 9; i++)
@@ -536,14 +749,11 @@ static int lsi_i2c_close(lsi_dev_t *d)
 {
     uint32_t val;
 
-    chip_write32(d, CHIP_I2C_RESET, 1);
-    do {
-        i2c_delay(d);
-    } while (chip_read32(d, CHIP_I2C_RESET) & 1);
+    lsi_i2c_reset(d);
 
-    val = dcr_read32(d, DCR_I2C_SELECT);
-    val &= ~0x800000;
-    dcr_write32(d, DCR_I2C_SELECT, val);
+    val = dcr_read32(d, d->dcr_i2c_select);
+    val &= ~DCR_I2C_SELECT_ENABLE;
+    dcr_write32(d, d->dcr_i2c_select, val);
 
     return 0;
 }
@@ -653,8 +863,10 @@ static int do_info(lsi_dev_t *d)
     printf("Registers:\n");
     printf(" DOORBELL:       0x%08x\n", read32(d, MPI2_DOORBELL));
     printf(" DIAG:           0x%08x\n", read32(d, d->r_diag));
-    printf(" DCR_I2C_SELECT: 0x%08x\n", dcr_read32(d, DCR_I2C_SELECT));
-    printf(" DCR_SBR_SELECT: 0x%08x\n", dcr_read32(d, DCR_SBR_CONFIG));
+    printf(" DCR_I2C_SELECT: 0x%08x (DCR 0x%x)\n",
+           dcr_read32(d, d->dcr_i2c_select), d->dcr_i2c_select);
+    printf(" DCR_SBR_SELECT: 0x%08x (DCR 0x%x)\n",
+           dcr_read32(d, d->dcr_sbr_config), d->dcr_sbr_config);
     printf(" CHIP_I2C_PINS:  0x%08x\n", chip_read32(d, CHIP_I2C_PINS));
 
     print_ioc_state(d);
@@ -662,58 +874,127 @@ static int do_info(lsi_dev_t *d)
     return 0;
 }
 
-static int do_readsbr(lsi_dev_t *d, const char *filename)
+static int parse_sbr_size(const char *arg, int *size)
 {
-    uint8_t sbr[256];
-    int ret;
+    if (!arg) {
+        *size = SBR_SIZE_DEFAULT;
+        return 0;
+    }
+    char *end;
+    long v = strtol(arg, &end, 0);
+    if (*end || (v != 256 && v != 512)) {
+        fprintf(stderr, "SBR size must be 256 or 512\n");
+        return -1;
+    }
+    *size = v;
+    return 0;
+}
+
+static int check_sbr_size(lsi_dev_t *d, int size)
+{
+    if (size > 256 && d->eep_type != EEPROM_TYPE_16BIT) {
+        fprintf(stderr, "EEPROM uses 8-bit addressing; only 256 bytes are "
+                "reachable\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int do_readsbr(lsi_dev_t *d, const char *filename, const char *size_arg)
+{
+    uint8_t sbr[SBR_SIZE_MAX];
+    int size, ret;
+
+    if (parse_sbr_size(size_arg, &size) < 0)
+        return -1;
 
     ret = lsi_i2c_init(d);
     if (ret < 0)
         return ret;
 
-    printf("Reading SBR...\n");
-    ret = lsi_i2c_read_sbr(d, 0, sizeof(sbr), sbr);
+    ret = check_sbr_size(d, size);
     if (ret < 0)
-        return ret;
+        goto out;
+
+    printf("Reading SBR (%d bytes)...\n", size);
+    ret = lsi_i2c_read_sbr(d, 0, size, sbr);
+    if (ret < 0)
+        goto out;
 
     int fd = open(filename, O_CREAT|O_WRONLY|O_TRUNC, 0666);
-    ret = write(fd, sbr, sizeof(sbr));
-    if (ret != sizeof(sbr)) {
+    if (fd < 0) {
+        perror("open");
+        ret = -1;
+        goto out;
+    }
+    if (write(fd, sbr, size) != size) {
         perror("write");
-        return -1;
+        close(fd);
+        ret = -1;
+        goto out;
     }
     close(fd);
     printf("SBR saved to %s\n", filename);
+    ret = 0;
 
+out:
     lsi_i2c_close(d);
-    return 0;
+    return ret;
 }
 
 static int do_writesbr(lsi_dev_t *d, const char *filename)
 {
-    uint8_t sbr[256];
+    uint8_t sbr[SBR_SIZE_MAX + 1];
+    uint8_t verify[SBR_SIZE_MAX];
     int ret;
+
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) {
+        perror("open");
+        return -1;
+    }
+    ssize_t size = read(fd, sbr, sizeof(sbr));
+    close(fd);
+    if (size != 256 && size != 512) {
+        fprintf(stderr, "%s: SBR file must be exactly 256 or 512 bytes\n",
+                filename);
+        return -1;
+    }
 
     ret = lsi_i2c_init(d);
     if (ret < 0)
         return ret;
 
-    int fd = open(filename, O_RDONLY);
-    ret = read(fd, sbr, sizeof(sbr));
-    if (ret != sizeof(sbr)) {
-        perror("read");
-        return -1;
-    }
-    close(fd);
-
-    printf("Writing SBR...\n");
-    ret = lsi_i2c_write_sbr(d, 0, sizeof(sbr), sbr);
+    ret = check_sbr_size(d, size);
     if (ret < 0)
-        return ret;
-    printf("SBR written from %s\n", filename);
+        goto out;
 
+    printf("Writing SBR (%zd bytes)...\n", size);
+    ret = lsi_i2c_write_sbr(d, 0, size, sbr);
+    if (ret < 0)
+        goto out;
+
+    printf("Verifying...\n");
+    ret = lsi_i2c_read_sbr(d, 0, size, verify);
+    if (ret < 0)
+        goto out;
+    if (memcmp(sbr, verify, size)) {
+        for (int i = 0; i < size; i++) {
+            if (sbr[i] != verify[i]) {
+                fprintf(stderr, "Verify failed at offset 0x%x: wrote %02x, "
+                        "read %02x\n", i, sbr[i], verify[i]);
+                break;
+            }
+        }
+        ret = -1;
+        goto out;
+    }
+    printf("SBR written from %s\n", filename);
+    ret = 0;
+
+out:
     lsi_i2c_close(d);
-    return 0;
+    return ret;
 }
 
 static int do_reset(lsi_dev_t *d)
@@ -884,10 +1165,10 @@ static void usage(char *argv0)
     fprintf(stderr, "Supported operations:\n");
     fprintf(stderr, "  info\n");
     fprintf(stderr, "    Print the device state and registers\n");
-    fprintf(stderr, "  readsbr <sbr.bin>\n");
-    fprintf(stderr, "    Read the SBR.\n");
+    fprintf(stderr, "  readsbr <sbr.bin> [256|512]\n");
+    fprintf(stderr, "    Read the SBR (default 256 bytes).\n");
     fprintf(stderr, "  writesbr <sbr.bin>\n");
-    fprintf(stderr, "    Write the SBR.\n");
+    fprintf(stderr, "    Write the SBR (256 or 512 byte file) and verify it.\n");
     fprintf(stderr, " *reset\n");
     fprintf(stderr, "    Perform a normal adapter reset. This also reloads\n");
     fprintf(stderr, "    the SBR.\n");
@@ -907,6 +1188,11 @@ static void usage(char *argv0)
     fprintf(stderr, "* Operation forcefully unbinds the kernel driver. Make\n");
     fprintf(stderr, "  sure your disks are not in use!\n");
     fprintf(stderr, "\n");
+    fprintf(stderr, "Supported chips: SAS2008/2108/2208/2308 and\n");
+    fprintf(stderr, "SAS3004/3008/3108/3216/3224/3316/3324. The register\n");
+    fprintf(stderr, "layout is picked from the PCI device ID; set\n");
+    fprintf(stderr, "LSIREC_GEN=2 or LSIREC_GEN=3 to override it.\n");
+    fprintf(stderr, "\n");
     fprintf(stderr, "Example: %s 0000:01:00.0 readsbr sbr.bin\n", argv0);
     fprintf(stderr, "\n");
 }
@@ -925,8 +1211,8 @@ int main(int argc, char **argv)
 
     if (!strcmp(argv[2], "info")) {
         return !!do_info(&dev);
-    } else if (!strcmp(argv[2], "readsbr") && argc == 4) {
-        return !!do_readsbr(&dev, argv[3]);
+    } else if (!strcmp(argv[2], "readsbr") && (argc == 4 || argc == 5)) {
+        return !!do_readsbr(&dev, argv[3], argc == 5 ? argv[4] : NULL);
     } else if (!strcmp(argv[2], "writesbr") && argc == 4) {
         return !!do_writesbr(&dev, argv[3]);
     } else if (!strcmp(argv[2], "reset")) {

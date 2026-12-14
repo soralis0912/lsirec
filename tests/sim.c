@@ -3,7 +3,9 @@
  *
  * Builds lsirec.c against a register-level model of the parts it touches:
  * the MPI diag unlock, the DIAG_RW window into the chip address space, the
- * DCR window, the bit-banged I2C pins and a 24Cxx-style SBR EEPROM. The model
+ * DCR window, the bit-banged I2C pins and a 24Cxx-style SBR EEPROM, plus the
+ * flash window (BAR3 + MMIO 0x1030-0x1038) and a CFI NOR flash chip with
+ * either the Intel or the AMD command set. The model
  * only answers at the addresses the given chip generation uses, so a wrong
  * DCR address or chip address high word shows up as a failed SBR access.
  *
@@ -26,6 +28,7 @@
 
 static struct {
     int gen;                    /* hardware generation being simulated */
+    int dev_2208;               /* SAS2208/2308-class flash controller */
     uint32_t sbr_config;        /* DCR SBR config value */
     int eep_16bit;              /* EEPROM addressing actually used */
     uint8_t eep_addr;
@@ -51,7 +54,219 @@ static struct {
     uint16_t ptr;
     uint8_t mem[1024];
     int mem_size;
+
+    /* reset / halt */
+    int halted;
+
+    /* flash window and controller */
+    uint32_t win_low, win_high, win_enable;
+    uint32_t fcfg, fctl;
+    uint32_t max_win_base;
+
+    /* CFI flash chip */
+    int fl_cmdset;              /* 2 = AMD, 3 = Intel */
+    enum { F_READ, F_CFI, F_STATUS, F_PROG, F_UNLOCK, F_ERASE } fl_mode;
+    int amd_seq;                /* AMD unlock cycle tracking */
+    int amd_erase_setup;
+    int amd_program;
+    uint16_t fl_status;
+    uint8_t fl[256 * 1024];
+    int fl_locked[64];
+    int lock_stuck;
+    uint8_t cfi[0x60];
 } S;
+
+static uint32_t hw_chip_high(void);
+
+#define FL_SIZE   (256 * 1024)
+#define WIN_SIZE  (64 * 1024)
+
+static int hw_flash_2208(void)
+{
+    return S.gen == 3 || S.dev_2208;
+}
+
+static int fl_block(uint32_t a)
+{
+    /* region 0: 8 x 8 KiB, region 1: 3 x 64 KiB (same for both types) */
+    if (a < 0x10000)
+        return a / 0x2000;
+    return 8 + (a - 0x10000) / 0x10000;
+}
+
+static void fl_block_range(int blk, uint32_t *start, uint32_t *len)
+{
+    if (blk < 8) {
+        *start = blk * 0x2000;
+        *len = 0x2000;
+    } else {
+        *start = 0x10000 + (blk - 8) * 0x10000;
+        *len = 0x10000;
+    }
+}
+
+static void fl_build_cfi(void)
+{
+    memset(S.cfi, 0, sizeof(S.cfi));
+    S.cfi[0x10] = 'Q'; S.cfi[0x11] = 'R'; S.cfi[0x12] = 'Y';
+    S.cfi[0x13] = S.fl_cmdset; S.cfi[0x14] = 0;
+    S.cfi[0x27] = 18;           /* 256 KiB */
+    S.cfi[0x2C] = 2;
+    S.cfi[0x2D] = 7;  S.cfi[0x2E] = 0; S.cfi[0x2F] = 0x20; S.cfi[0x30] = 0;
+    S.cfi[0x31] = 2;  S.cfi[0x32] = 0; S.cfi[0x33] = 0x00; S.cfi[0x34] = 1;
+}
+
+/* is the flash reachable through the window right now? */
+static int fl_reachable(uint32_t *chip_off, uint32_t win_off)
+{
+    if (!(S.win_enable & 1))
+        return 0;
+    if (S.win_high != hw_chip_high())
+        return 0;
+    if (hw_flash_2208()) {
+        if (S.fcfg != 0x3371011F || S.fctl != 2)
+            return 0;
+    } else {
+        if ((S.fcfg & 0x33710016) != 0x33710016 || S.fctl != 2)
+            return 0;
+    }
+    uint64_t a = (uint64_t)S.win_low + win_off;
+    if (a < 0xFE000000ULL || a >= 0xFE000000ULL + FL_SIZE)
+        return 0;
+    *chip_off = a - 0xFE000000ULL;
+    return 1;
+}
+
+static uint16_t fl_read16(uint32_t a)
+{
+    switch (S.fl_mode) {
+    case F_CFI:
+        return S.cfi[(a / 2) % sizeof(S.cfi)];
+    case F_STATUS:
+        return S.fl_status;
+    default:
+        return S.fl[a] | (S.fl[a + 1] << 8);
+    }
+}
+
+static void fl_erase(int blk)
+{
+    uint32_t start, len;
+    fl_block_range(blk, &start, &len);
+    memset(S.fl + start, 0xff, len);
+}
+
+static void fl_write16(uint32_t a, uint16_t v)
+{
+    uint32_t word = a / 2;
+
+    if (S.fl_cmdset == 2) {
+        if (S.amd_program) {
+            S.fl[a] &= v & 0xff;
+            S.fl[a + 1] &= v >> 8;
+            S.amd_program = 0;
+            return;
+        }
+        if (v == 0xF0) {
+            S.fl_mode = F_READ;
+            S.amd_seq = S.amd_erase_setup = 0;
+            return;
+        }
+        if (word == 0x55 && v == 0x98) {
+            S.fl_mode = F_CFI;
+            return;
+        }
+        if (S.amd_seq == 0 && word == 0x555 && v == 0xAA) {
+            S.amd_seq = 1;
+            return;
+        }
+        if (S.amd_seq == 1 && word == 0x2AA && v == 0x55) {
+            S.amd_seq = 2;
+            return;
+        }
+        if (S.amd_seq == 2) {
+            S.amd_seq = 0;
+            if (S.amd_erase_setup && v == 0x30) {
+                fl_erase(fl_block(a));
+                S.amd_erase_setup = 0;
+                return;
+            }
+            if (word == 0x555 && v == 0x80) {
+                S.amd_erase_setup = 1;
+                return;
+            }
+            if (word == 0x555 && v == 0xA0) {
+                S.amd_program = 1;
+                return;
+            }
+        }
+        S.amd_seq = 0;
+        S.amd_erase_setup = 0;
+        return;
+    }
+
+    /* Intel */
+    switch (S.fl_mode) {
+    case F_PROG:
+        if (S.fl_locked[fl_block(a)]) {
+            S.fl_status = 0x80 | 0x10 | 0x02;
+        } else {
+            S.fl[a] &= v & 0xff;
+            S.fl[a + 1] &= v >> 8;
+            S.fl_status |= 0x80;
+        }
+        S.fl_mode = F_STATUS;
+        return;
+    case F_UNLOCK:
+        if (v == 0xD0 && !S.lock_stuck)
+            S.fl_locked[fl_block(a)] = 0;
+        S.fl_status |= 0x80;
+        S.fl_mode = F_STATUS;
+        return;
+    case F_ERASE:
+        if (v == 0xD0) {
+            if (S.fl_locked[fl_block(a)])
+                S.fl_status = 0x80 | 0x20 | 0x02;
+            else
+                fl_erase(fl_block(a));
+            S.fl_status |= 0x80;
+        }
+        S.fl_mode = F_STATUS;
+        return;
+    default:
+        break;
+    }
+    switch (v) {
+    case 0xFF: S.fl_mode = F_READ; break;
+    case 0xF0: S.fl_mode = F_READ; break;
+    case 0x98: S.fl_mode = F_CFI; break;
+    case 0x50: S.fl_status = 0x80; break;
+    case 0x60: S.fl_mode = F_UNLOCK; break;
+    case 0x20: S.fl_mode = F_ERASE; break;
+    case 0x40:
+    case 0x10: S.fl_mode = F_PROG; break;
+    case 0x70: S.fl_mode = F_STATUS; break;
+    default: break;
+    }
+}
+
+static uint32_t sim_win_read32(uint32_t offset)
+{
+    uint32_t a;
+    assert(!(offset & 3));
+    if (!fl_reachable(&a, offset))
+        return 0xffffffff;
+    return fl_read16(a) | ((uint32_t)fl_read16(a + 2) << 16);
+}
+
+static void sim_win_write16(uint32_t offset, uint16_t data)
+{
+    uint32_t a;
+    assert(!(offset & 1));
+    if (!fl_reachable(&a, offset))
+        return;
+    fl_write16(a, data);
+}
 
 static uint32_t hw_dcr_i2c_select(void)
 {
@@ -200,7 +415,13 @@ static uint32_t sim_read32(uint32_t offset)
 {
     switch (offset) {
     case MPI2_DOORBELL:
-        return MPI2_DOORBELL_READY;
+        return S.halted ? 0 : MPI2_DOORBELL_READY;
+    case 0x1030:
+        return S.win_low;
+    case 0x1034:
+        return S.win_high;
+    case 0x1038:
+        return S.win_enable;
     case MPI2_DIAG:
         return S.diag;
     case MR_DIAG:
@@ -221,6 +442,14 @@ static uint32_t sim_read32(uint32_t offset)
             }
             return 0;
         }
+        if (hw_flash_2208() && S.rw_low == CHIP_FLASH_CFG_2208)
+            return S.fcfg;
+        if (hw_flash_2208() && S.rw_low == CHIP_FLASH_CTL_2208)
+            return S.fctl;
+        if (!hw_flash_2208() && S.rw_low == CHIP_FLASH_CFG_2008)
+            return S.fcfg;
+        if (!hw_flash_2208() && S.rw_low == CHIP_FLASH_CTL_2008)
+            return S.fctl;
         if (S.rw_low == CHIP_I2C_PINS)
             return (S.scl ? CHIP_I2C_SCL_RD : 0) |
                    (S.sda ? CHIP_I2C_SDA_RD : 0) |
@@ -247,9 +476,29 @@ static void sim_write32(uint32_t offset, uint32_t data)
         }
         break;
     case MPI2_DIAG:
-        if (S.diag & MPI2_DIAG_WRITE_ENABLE)
-            S.diag = (S.diag & MPI2_DIAG_WRITE_ENABLE) |
-                     (data & ~MPI2_DIAG_WRITE_ENABLE);
+        if (!(S.diag & MPI2_DIAG_WRITE_ENABLE))
+            break;
+        if (data & MPI2_DIAG_RESET_ADAPTER) {
+            /* reset: drops the unlock, IOC stays down if FORCE_HCB */
+            S.halted = !!(data & MPI2_DIAG_FORCE_HCB);
+            S.diag = data & MPI2_DIAG_FORCE_HCB;
+            S.fcfg = S.fctl = 0;
+            S.win_enable = 0;
+            break;
+        }
+        S.diag = (S.diag & MPI2_DIAG_WRITE_ENABLE) |
+                 (data & ~MPI2_DIAG_WRITE_ENABLE);
+        break;
+    case 0x1030:
+        S.win_low = data;
+        if (data > S.max_win_base)
+            S.max_win_base = data;
+        break;
+    case 0x1034:
+        S.win_high = data;
+        break;
+    case 0x1038:
+        S.win_enable = data & 1;
         break;
     case MPI2_DIAG_RW_ADDRESS_LOW:
         S.rw_low = data;
@@ -267,7 +516,15 @@ static void sim_write32(uint32_t offset, uint32_t data)
     case MPI2_DIAG_RW_DATA:
         if (!chip_access_ok())
             break;
-        if (S.rw_low == CHIP_I2C_RESET && (data & 1)) {
+        if (hw_flash_2208() && S.rw_low == CHIP_FLASH_CFG_2208)
+            S.fcfg = data;
+        else if (hw_flash_2208() && S.rw_low == CHIP_FLASH_CTL_2208)
+            S.fctl = data;
+        else if (!hw_flash_2208() && S.rw_low == CHIP_FLASH_CFG_2008)
+            S.fcfg = data;
+        else if (!hw_flash_2208() && S.rw_low == CHIP_FLASH_CTL_2008)
+            S.fctl = data;
+        else if (S.rw_low == CHIP_I2C_RESET && (data & 1)) {
             S.i2c_reset_busy = 2;
             S.host_scl_drv = S.host_sda_drv = 0;
             S.eep_sda_drv = 0;
@@ -328,10 +585,28 @@ static void setup(int gen, uint16_t device, uint32_t sbr_config, int mem_size)
     const char *res =
         "0x000000000000e000 0x000000000000e0ff 0x0000000000040101\n"
         "0x00000000fb240000 0x00000000fb24ffff 0x0000000000140204\n"
-        "0x0000000000000000 0x0000000000000000 0x0000000000000000\n";
+        "0x0000000000000000 0x0000000000000000 0x0000000000000000\n"
+        "0x00000000fb200000 0x00000000fb20ffff 0x0000000000140204\n";
     write_file("sim-sysfs/" PCI_ID "/resource", res, strlen(res));
     static uint8_t page[4096];
     write_file("sim-sysfs/" PCI_ID "/resource1", page, sizeof(page));
+    write_file("sim-sysfs/" PCI_ID "/resource3", page, sizeof(page));
+
+    S.dev_2208 = (device >= 0x80 && device <= 0x8f) || device == 0x5b;
+    S.fl_cmdset = 3;
+    for (int i = 0; i < FL_SIZE; i++)
+        S.fl[i] = (uint8_t)(i * 13 + (i >> 9));
+    for (int i = 0; i < 64; i++)
+        S.fl_locked[i] = 1;
+    fl_build_cfi();
+}
+
+static void set_flash_type(int cmdset)
+{
+    S.fl_cmdset = cmdset;
+    if (cmdset == 2)
+        memset(S.fl_locked, 0, sizeof(S.fl_locked));
+    fl_build_cfi();
 }
 
 static int run(const char *op, const char *arg1, const char *arg2)
@@ -375,6 +650,36 @@ static void test_roundtrip(const char *name, int gen, uint16_t device,
           "byte after the SBR untouched");
     CHECK(!(S.i2c_select & 0x800000), "I2C select released afterwards");
     CHECK(S.bad_access == 0, "no chip access without diag unlock");
+}
+
+static void test_flash(const char *name, int gen, uint16_t device,
+                       int cmdset)
+{
+    static uint8_t want[FL_SIZE], got[FL_SIZE + 1];
+
+    printf("== Flash: %s\n", name);
+    setup(gen, device, 0x0, 1024);
+    set_flash_type(cmdset);
+
+    CHECK(run("readflash", "flash.bin", NULL) == 0, "readflash succeeds");
+    CHECK(read_file("flash.bin", got, sizeof(got)) == FL_SIZE &&
+          !memcmp(got, S.fl, FL_SIZE), "dump matches flash contents");
+    CHECK(S.halted, "IOC halted for flash access");
+    CHECK(S.max_win_base >= 0xFE000000 + FL_SIZE - WIN_SIZE,
+          "window paged across the whole chip");
+
+    CHECK(run("cleanflash", NULL, NULL) == 0, "cleanflash succeeds");
+    int blank = 1;
+    for (int i = 0; i < FL_SIZE; i++)
+        blank &= S.fl[i] == 0xff;
+    CHECK(blank, "flash is blank");
+
+    for (int i = 0; i < FL_SIZE; i++)
+        want[i] = (i & 0x3ff) < 0x200 ? (uint8_t)(i ^ (i >> 8)) : 0xff;
+    write_file("img.bin", want, FL_SIZE);
+    CHECK(run("writeflash", "img.bin", NULL) == 0, "writeflash succeeds");
+    CHECK(!memcmp(S.fl, want, FL_SIZE), "flash holds the image");
+    CHECK(S.fl_mode == F_READ, "flash left in read-array mode");
 }
 
 int main(void)
@@ -425,6 +730,39 @@ int main(void)
     write_file("in.bin", want, sizeof(want));
     CHECK(run("writesbr", "in.bin", NULL) != 0, "writesbr reports failure");
     CHECK(!(S.i2c_select & 0x800000), "I2C select released after error");
+
+    test_flash("SAS3008 iMR (CP400i), Intel flash", 3, 0x005f, 3);
+    test_flash("SAS3108, AMD flash", 3, 0x005d, 2);
+    test_flash("SAS2008, Intel flash", 2, 0x0072, 3);
+    test_flash("SAS2308, AMD flash", 2, 0x0087, 2);
+
+    printf("== Flash: wrong layout on SAS3 hardware is refused before erasing\n");
+    setup(3, 0x0097, 0x0, 1024);
+    {
+        static uint8_t before[FL_SIZE];
+        memcpy(before, S.fl, FL_SIZE);
+        setenv("LSIREC_GEN", "2", 1);
+        CHECK(run("cleanflash", NULL, NULL) != 0, "cleanflash fails");
+        unsetenv("LSIREC_GEN");
+        CHECK(!memcmp(before, S.fl, FL_SIZE), "flash untouched");
+    }
+
+    printf("== Flash: writeflash with a wrong-size image is refused\n");
+    setup(3, 0x005f, 0x0, 1024);
+    {
+        static uint8_t before[FL_SIZE];
+        memcpy(before, S.fl, FL_SIZE);
+        uint8_t small[4096];
+        memset(small, 0, sizeof(small));
+        write_file("img.bin", small, sizeof(small));
+        CHECK(run("writeflash", "img.bin", NULL) != 0, "writeflash fails");
+        CHECK(!memcmp(before, S.fl, FL_SIZE), "flash untouched");
+    }
+
+    printf("== Flash: a block that will not unlock is reported\n");
+    setup(3, 0x005f, 0x0, 1024);
+    S.lock_stuck = 1;
+    CHECK(run("cleanflash", NULL, NULL) != 0, "cleanflash fails");
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED",
            failures, failures == 1 ? "" : "s");

@@ -10,6 +10,6 @@ test: tests/sim
 
 clean:
 	rm -f lsirec tests/sim
-	rm -rf tests/sim-sysfs tests/in.bin tests/out.bin
+	rm -rf tests/sim-sysfs tests/in.bin tests/out.bin tests/flash.bin tests/img.bin
 
 .PHONY: all test clean

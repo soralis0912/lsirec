@@ -2,3 +2,4 @@
 lsirec
 tests/sim
 tests/sim-sysfs/
+tests/*.bin

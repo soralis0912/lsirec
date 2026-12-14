@@ -108,6 +108,12 @@ typedef struct {
     uint32_t dcr_i2c_select;
     uint32_t dcr_sbr_config;
     uint32_t chip_addr_high;
+    int flash_ctl_2208;         // SAS2208/2308/SAS3 flash controller setup
+
+    void *win;                  // flash window BAR
+    uint64_t win_size;
+    uint32_t win_base;
+    int win_valid;
 
     void *hcdw;
 
@@ -354,6 +360,11 @@ static int lsi_select_gen(lsi_dev_t *d)
         d->gen = LSI_GEN_SAS2;
     }
 
+    // MegaRec's SAS2208/2308-class IDs share the SAS3 flash setup
+    d->flash_ctl_2208 = d->gen == LSI_GEN_SAS3 ||
+        (d->device >= 0x0080 && d->device <= 0x008f) ||
+        d->device == 0x005b || d->device == 0x002f;
+
     if (d->gen == LSI_GEN_SAS3) {
         d->dcr_i2c_select = DCR_I2C_SELECT_SAS3;
         d->dcr_sbr_config = DCR_SBR_CONFIG_SAS3;
@@ -426,7 +437,7 @@ static int lsi_setup_hcdw(lsi_dev_t *d)
     printf("Setting up HCB...\n");
 
     // Enable bus mastering
-    sprintf(path, "/sys/bus/pci/devices/%s/config", d->pci_id);
+    sprintf(path, SYSFS_PCI_DEVICES "/%s/config", d->pci_id);
 
     fd = open(path, O_RDWR);
     if (fd < 0) {
@@ -514,7 +525,7 @@ static int lsi_unbind_driver(lsi_dev_t *d)
     char path[128];
     int ret;
 
-    sprintf(path, "/sys/bus/pci/devices/%s/driver/unbind", d->pci_id);
+    sprintf(path, SYSFS_PCI_DEVICES "/%s/driver/unbind", d->pci_id);
 
     int fd = open(path, O_WRONLY|O_TRUNC);
     if (fd < 0) {
@@ -544,7 +555,7 @@ static int lsi_rescan(lsi_dev_t *d)
 
     printf("Removing PCI device...\n");
 
-    sprintf(path, "/sys/bus/pci/devices/%s/remove", d->pci_id);
+    sprintf(path, SYSFS_PCI_DEVICES "/%s/remove", d->pci_id);
 
     int fd = open(path, O_WRONLY|O_TRUNC);
     if (fd < 0) {
@@ -1140,6 +1151,589 @@ static int do_hostboot(lsi_dev_t *d, const char *filename)
     return 0;
 }
 
+/*
+ * Flash access, following MegaRec's -cleanflash path for SAS2208/2308/SAS3.
+ *
+ * The flash part is a parallel CFI NOR chip on a 16-bit bus at chip address
+ * FLASH_CHIP_BASE. The host reaches it through a window: the second memory
+ * BAR (BAR3 on SAS2008/SAS3008) maps a chunk of chip address space whose
+ * base is set in MMIO 0x1030/0x1034 and enabled by MMIO 0x1038 bit 0.
+ * MegaRec also writes two flash controller registers before touching it.
+ */
+
+#define MMIO_FLASH_WIN_LOW      0x1030
+#define MMIO_FLASH_WIN_HIGH     0x1034
+#define MMIO_FLASH_WIN_ENABLE   0x1038
+
+#define FLASH_CHIP_BASE         0xFE000000
+#define FLASH_MAX_SIZE          (0x100000000ULL - FLASH_CHIP_BASE)
+
+// Flash controller setup MegaRec does before flash access
+#define CHIP_FLASH_CFG_2208     0xC20C2200
+#define CHIP_FLASH_CTL_2208     0xC20C2060
+#define CHIP_FLASH_CFG_2208_VAL 0x3371011F
+#define CHIP_FLASH_CFG_2008     0xC20C3010
+#define CHIP_FLASH_CTL_2008     0xC20C3060
+#define CHIP_FLASH_CFG_2008_SET 0x33710016
+
+#define CFI_CMDSET_INTEL_EXT    0x0001
+#define CFI_CMDSET_AMD_STD      0x0002
+#define CFI_CMDSET_INTEL_STD    0x0003
+
+typedef struct {
+    uint8_t q[0x60];            // CFI query bytes, one per word address
+    uint16_t cmdset;
+    uint32_t size;
+    int nregions;
+    struct {
+        uint32_t blocks;
+        uint32_t block_size;
+    } region[8];
+} cfi_info_t;
+
+#ifdef LSIREC_SIM
+static uint32_t sim_win_read32(uint32_t offset);
+static void sim_win_write16(uint32_t offset, uint16_t data);
+#endif
+
+static uint32_t win_read32(lsi_dev_t *d, uint32_t offset)
+{
+#ifdef LSIREC_SIM
+    return sim_win_read32(offset);
+#endif
+    return *(volatile uint32_t *)((uint8_t *)d->win + offset);
+}
+
+static void win_write16(lsi_dev_t *d, uint32_t offset, uint16_t data)
+{
+#ifdef LSIREC_SIM
+    sim_win_write16(offset, data);
+    return;
+#endif
+    *(volatile uint16_t *)((uint8_t *)d->win + offset) = data;
+}
+
+static int flash_set_page(lsi_dev_t *d, uint32_t addr, uint32_t *offset)
+{
+    uint32_t base = FLASH_CHIP_BASE + (addr / d->win_size) * d->win_size;
+
+    *offset = addr % d->win_size;
+    if (d->win_valid && d->win_base == base)
+        return 0;
+
+    for (int i = 0; i < 100; i++) {
+        write32(d, MMIO_FLASH_WIN_HIGH, d->chip_addr_high);
+        write32(d, MMIO_FLASH_WIN_LOW, base);
+        if (read32(d, MMIO_FLASH_WIN_LOW) == base) {
+            d->win_base = base;
+            d->win_valid = 1;
+            return 0;
+        }
+        usleep(1000);
+    }
+    fprintf(stderr, "Flash window base did not stick (wanted 0x%08x, "
+            "read 0x%08x)\n", base, read32(d, MMIO_FLASH_WIN_LOW));
+    d->win_valid = 0;
+    return -1;
+}
+
+// addr is a byte address within the flash chip; the bus is 16 bits wide
+static void flash_w16(lsi_dev_t *d, uint32_t addr, uint16_t data)
+{
+    uint32_t off;
+    if (flash_set_page(d, addr, &off) < 0)
+        return;
+    win_write16(d, off & ~1, data);
+}
+
+static uint16_t flash_r16(lsi_dev_t *d, uint32_t addr)
+{
+    uint32_t off;
+    if (flash_set_page(d, addr, &off) < 0)
+        return 0xffff;
+    // MegaRec reads through the window with aligned 32-bit accesses
+    uint32_t val = win_read32(d, off & ~3);
+    return (val >> ((off & 2) * 8)) & 0xffff;
+}
+
+static void flash_cmd(lsi_dev_t *d, uint32_t word_addr, uint16_t cmd)
+{
+    flash_w16(d, word_addr * 2, cmd);
+}
+
+static void flash_read_mode(lsi_dev_t *d, const cfi_info_t *cfi)
+{
+    if (cfi && cfi->cmdset == CFI_CMDSET_AMD_STD)
+        flash_cmd(d, 0, 0xF0);
+    else
+        flash_cmd(d, 0, 0xFF);
+}
+
+static int find_mem_bar_after(const char *pci_id, int after, uint64_t *size)
+{
+    char path[128];
+    unsigned long long start, end, flags;
+    int index = 0;
+
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/resource", pci_id);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        return -1;
+    }
+    while (index < 6 &&
+           fscanf(f, "%llx %llx %llx", &start, &end, &flags) == 3) {
+        if (index > after && (flags & IORESOURCE_MEM) && end > start) {
+            fclose(f);
+            *size = end - start + 1;
+            return index;
+        }
+        index++;
+    }
+    fclose(f);
+    return -1;
+}
+
+static int flash_controller_setup(lsi_dev_t *d)
+{
+    uint32_t val;
+
+    if (d->flash_ctl_2208) {
+        val = chip_read32(d, CHIP_FLASH_CFG_2208);
+        if (val == 0xffffffff)
+            goto bad;
+        chip_write32(d, CHIP_FLASH_CFG_2208, CHIP_FLASH_CFG_2208_VAL);
+        usleep(5000);
+        chip_read32(d, CHIP_FLASH_CFG_2208);
+        usleep(5000);
+        chip_read32(d, CHIP_FLASH_CTL_2208);
+        chip_write32(d, CHIP_FLASH_CTL_2208, 2);
+        usleep(5000);
+        chip_read32(d, CHIP_FLASH_CTL_2208);
+    } else {
+        val = chip_read32(d, CHIP_FLASH_CFG_2008);
+        if (val == 0xffffffff)
+            goto bad;
+        chip_write32(d, CHIP_FLASH_CFG_2008, val | CHIP_FLASH_CFG_2008_SET);
+        usleep(5000);
+        chip_read32(d, CHIP_FLASH_CFG_2008);
+        usleep(5000);
+        chip_read32(d, CHIP_FLASH_CTL_2008);
+        chip_write32(d, CHIP_FLASH_CTL_2008, 2);
+        usleep(5000);
+    }
+    return 0;
+
+bad:
+    fprintf(stderr, "Flash controller registers read all-ones; wrong "
+            "register layout, or the chip needs a power cycle\n");
+    return -1;
+}
+
+static int cfi_query(lsi_dev_t *d, cfi_info_t *cfi)
+{
+    memset(cfi, 0, sizeof(*cfi));
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        flash_cmd(d, 0, 0xFF);
+        flash_cmd(d, 0, 0xFF);
+        flash_cmd(d, 0, 0xF0);
+        flash_cmd(d, 0, 0xF0);
+        flash_cmd(d, 0x55, 0x98);
+
+        for (int i = 0; i < (int)sizeof(cfi->q); i++)
+            cfi->q[i] = flash_r16(d, i * 2) & 0xff;
+
+        if (cfi->q[0x10] == 'Q' && cfi->q[0x11] == 'R' && cfi->q[0x12] == 'Y')
+            break;
+        if (attempt == 1) {
+            flash_cmd(d, 0, 0xF0);
+            flash_cmd(d, 0, 0xFF);
+            fprintf(stderr, "CFI query failed (read %02x %02x %02x), flash "
+                    "not accessible\n", cfi->q[0x10], cfi->q[0x11],
+                    cfi->q[0x12]);
+            return -1;
+        }
+    }
+
+    cfi->cmdset = cfi->q[0x13] | (cfi->q[0x14] << 8);
+    flash_read_mode(d, cfi);
+
+    if (cfi->q[0x27] < 16 || cfi->q[0x27] > 25) {
+        fprintf(stderr, "CFI: implausible flash size 2^%d\n", cfi->q[0x27]);
+        return -1;
+    }
+    cfi->size = 1u << cfi->q[0x27];
+    cfi->nregions = cfi->q[0x2C];
+    if (cfi->nregions < 1 || cfi->nregions > 8) {
+        fprintf(stderr, "CFI: bad erase region count %d\n", cfi->nregions);
+        return -1;
+    }
+
+    uint32_t total = 0;
+    for (int i = 0; i < cfi->nregions; i++) {
+        uint8_t *r = &cfi->q[0x2D + 4 * i];
+        cfi->region[i].blocks = (r[0] | (r[1] << 8)) + 1;
+        uint32_t sz = (r[2] | (r[3] << 8)) * 256;
+        cfi->region[i].block_size = sz ? sz : 128;
+        total += cfi->region[i].blocks * cfi->region[i].block_size;
+    }
+    if (total != cfi->size) {
+        fprintf(stderr, "CFI: erase regions cover 0x%x bytes, device size "
+                "is 0x%x\n", total, cfi->size);
+        return -1;
+    }
+
+    switch (cfi->cmdset) {
+    case CFI_CMDSET_INTEL_EXT:
+    case CFI_CMDSET_INTEL_STD:
+    case CFI_CMDSET_AMD_STD:
+        break;
+    default:
+        fprintf(stderr, "CFI: unsupported command set 0x%04x\n", cfi->cmdset);
+        return -1;
+    }
+
+    printf("Flash: %u KiB, CFI command set 0x%04x (%s), %d erase region%s\n",
+           cfi->size / 1024, cfi->cmdset,
+           cfi->cmdset == CFI_CMDSET_AMD_STD ? "AMD" : "Intel",
+           cfi->nregions, cfi->nregions == 1 ? "" : "s");
+    for (int i = 0; i < cfi->nregions; i++)
+        printf("  %u x %u KiB\n", cfi->region[i].blocks,
+               cfi->region[i].block_size / 1024);
+
+    return 0;
+}
+
+static int flash_open(lsi_dev_t *d, cfi_info_t *cfi)
+{
+    char path[128];
+    uint64_t size;
+    int idx;
+
+    idx = find_mem_bar_after(d->pci_id, d->bar_index, &size);
+    if (idx < 0) {
+        fprintf(stderr, "No second memory BAR for the flash window. "
+                "(MegaRec can fall back to the expansion ROM BAR; lsirec "
+                "does not.)\n");
+        return -1;
+    }
+    if (size > FLASH_MAX_SIZE)
+        size = FLASH_MAX_SIZE;
+    if (size < 0x1000) {
+        fprintf(stderr, "Flash window BAR%d is too small (0x%llx)\n", idx,
+                (unsigned long long)size);
+        return -1;
+    }
+
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/resource%d",
+             d->pci_id, idx);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        perror("open flash window bar");
+        return -1;
+    }
+    d->win = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (d->win == MAP_FAILED) {
+        perror("mmap flash window bar");
+        d->win = NULL;
+        return -1;
+    }
+    d->win_size = size;
+    d->win_valid = 0;
+    printf("Flash window: BAR%d, %llu KiB\n", idx,
+           (unsigned long long)size / 1024);
+
+    write32(d, MMIO_FLASH_WIN_ENABLE,
+            read32(d, MMIO_FLASH_WIN_ENABLE) | 1);
+    if (!(read32(d, MMIO_FLASH_WIN_ENABLE) & 1)) {
+        fprintf(stderr, "Could not enable the flash window\n");
+        return -1;
+    }
+
+    if (flash_controller_setup(d) < 0)
+        return -1;
+
+    return cfi_query(d, cfi);
+}
+
+static void flash_close(lsi_dev_t *d)
+{
+    if (d->win) {
+        munmap(d->win, d->win_size);
+        d->win = NULL;
+    }
+}
+
+static int intel_wait(lsi_dev_t *d, uint32_t addr, int timeout_ms,
+                      const char *what)
+{
+    uint16_t st = 0;
+    for (int i = 0; i < timeout_ms * 10; i++) {
+        st = flash_r16(d, addr);
+        if (st & 0x80)
+            break;
+        usleep(100);
+    }
+    flash_w16(d, addr, 0x50);
+    flash_w16(d, addr, 0xFF);
+    if (!(st & 0x80)) {
+        fprintf(stderr, "%s at 0x%x: timeout\n", what, addr);
+        return -1;
+    }
+    if (st & 0x3a) {
+        fprintf(stderr, "%s at 0x%x: status 0x%02x%s\n", what, addr,
+                st & 0xff, (st & 0x02) ? " (block locked)" :
+                (st & 0x08) ? " (VPP low)" : "");
+        return -1;
+    }
+    return 0;
+}
+
+static int amd_wait(lsi_dev_t *d, uint32_t addr, uint16_t want,
+                    int timeout_ms, const char *what)
+{
+    for (int i = 0; i < timeout_ms * 10; i++) {
+        uint16_t v = flash_r16(d, addr);
+        if (v == want)
+            return 0;
+        if ((v & 0x20) && flash_r16(d, addr) != want &&
+            flash_r16(d, addr) != want) {
+            // DQ5 set and still not done: the operation failed
+            break;
+        }
+        usleep(100);
+    }
+    flash_cmd(d, 0, 0xF0);
+    fprintf(stderr, "%s at 0x%x: failed or timed out\n", what, addr);
+    return -1;
+}
+
+static void amd_unlock(lsi_dev_t *d)
+{
+    flash_cmd(d, 0x555, 0xAA);
+    flash_cmd(d, 0x2AA, 0x55);
+}
+
+static int flash_erase_block(lsi_dev_t *d, const cfi_info_t *cfi,
+                             uint32_t addr)
+{
+    if (cfi->cmdset == CFI_CMDSET_AMD_STD) {
+        amd_unlock(d);
+        flash_cmd(d, 0x555, 0x80);
+        amd_unlock(d);
+        flash_w16(d, addr, 0x30);
+        return amd_wait(d, addr, 0xFFFF, 10000, "Erase");
+    }
+
+    flash_w16(d, addr, 0x50);
+    flash_w16(d, addr, 0x60);      // block unlock
+    flash_w16(d, addr, 0xD0);
+    flash_w16(d, addr, 0x20);      // block erase
+    flash_w16(d, addr, 0xD0);
+    return intel_wait(d, addr, 10000, "Erase");
+}
+
+static int flash_program_word(lsi_dev_t *d, const cfi_info_t *cfi,
+                              uint32_t addr, uint16_t data)
+{
+    if (cfi->cmdset == CFI_CMDSET_AMD_STD) {
+        amd_unlock(d);
+        flash_cmd(d, 0x555, 0xA0);
+        flash_w16(d, addr, data);
+        return amd_wait(d, addr, data, 100, "Program");
+    }
+
+    flash_w16(d, addr, 0x40);
+    flash_w16(d, addr, data);
+    return intel_wait(d, addr, 100, "Program");
+}
+
+static int flash_erase_all(lsi_dev_t *d, const cfi_info_t *cfi)
+{
+    uint32_t addr = 0;
+
+    printf("Erasing %u KiB...\n", cfi->size / 1024);
+    for (int r = 0; r < cfi->nregions; r++) {
+        for (uint32_t b = 0; b < cfi->region[r].blocks; b++) {
+            if (flash_erase_block(d, cfi, addr) < 0)
+                return -1;
+            addr += cfi->region[r].block_size;
+            printf("\r  %3u%%", (unsigned)((uint64_t)addr * 100 / cfi->size));
+            fflush(stdout);
+        }
+    }
+    printf("\n");
+    flash_read_mode(d, cfi);
+
+    printf("Blank check...\n");
+    for (addr = 0; addr < cfi->size; addr += 2) {
+        uint16_t v = flash_r16(d, addr);
+        if (v != 0xffff) {
+            fprintf(stderr, "Blank check failed at 0x%x: 0x%04x\n", addr, v);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int flash_read_all(lsi_dev_t *d, const cfi_info_t *cfi, uint8_t *buf)
+{
+    flash_read_mode(d, cfi);
+    for (uint32_t addr = 0; addr < cfi->size; addr += 2) {
+        uint16_t v = flash_r16(d, addr);
+        buf[addr] = v & 0xff;
+        buf[addr + 1] = v >> 8;
+    }
+    return 0;
+}
+
+static int flash_prepare(lsi_dev_t *d, cfi_info_t *cfi)
+{
+    const char *nohalt = getenv("LSIREC_FLASH_NOHALT");
+
+    if (nohalt && *nohalt && strcmp(nohalt, "0")) {
+        printf("LSIREC_FLASH_NOHALT set: not halting the IOC\n");
+        if (lsi_unbind_driver(d) < 0)
+            return -1;
+    } else {
+        // Keep the IOC firmware away from the flash while we use it
+        if (do_halt(d) < 0)
+            return -1;
+    }
+    return flash_open(d, cfi);
+}
+
+static int do_readflash(lsi_dev_t *d, const char *filename)
+{
+    cfi_info_t cfi;
+    int ret = -1;
+    uint8_t *buf = NULL;
+
+    if (flash_prepare(d, &cfi) < 0)
+        goto out;
+
+    buf = malloc(cfi.size);
+    if (!buf) {
+        perror("malloc");
+        goto out;
+    }
+    printf("Reading flash...\n");
+    flash_read_all(d, &cfi, buf);
+
+    int fd = open(filename, O_CREAT|O_WRONLY|O_TRUNC, 0666);
+    if (fd < 0) {
+        perror("open");
+        goto out;
+    }
+    if (write(fd, buf, cfi.size) != (ssize_t)cfi.size) {
+        perror("write");
+        close(fd);
+        goto out;
+    }
+    close(fd);
+    printf("Flash saved to %s\n", filename);
+    ret = 0;
+
+out:
+    free(buf);
+    flash_close(d);
+    return ret;
+}
+
+static int do_cleanflash(lsi_dev_t *d)
+{
+    cfi_info_t cfi;
+    int ret = -1;
+
+    if (flash_prepare(d, &cfi) < 0)
+        goto out;
+    if (flash_erase_all(d, &cfi) < 0)
+        goto out;
+    printf("Flash erased. The IOC is halted; use hostboot or reset.\n");
+    ret = 0;
+
+out:
+    flash_close(d);
+    return ret;
+}
+
+static int do_writeflash(lsi_dev_t *d, const char *filename)
+{
+    cfi_info_t cfi;
+    int ret = -1;
+    uint8_t *img = NULL, *verify = NULL;
+    struct stat st;
+
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) {
+        perror("open");
+        return -1;
+    }
+    if (fstat(fd, &st) < 0) {
+        perror("fstat");
+        close(fd);
+        return -1;
+    }
+
+    if (flash_prepare(d, &cfi) < 0)
+        goto out_fd;
+
+    if ((uint64_t)st.st_size != cfi.size) {
+        fprintf(stderr, "%s is %lld bytes, the flash is %u bytes. writeflash "
+                "takes a full raw image, e.g. from readflash.\n", filename,
+                (long long)st.st_size, cfi.size);
+        goto out_fd;
+    }
+
+    img = malloc(cfi.size);
+    verify = malloc(cfi.size);
+    if (!img || !verify) {
+        perror("malloc");
+        goto out_fd;
+    }
+    if (read(fd, img, cfi.size) != (ssize_t)cfi.size) {
+        perror("read");
+        goto out_fd;
+    }
+
+    if (flash_erase_all(d, &cfi) < 0)
+        goto out_fd;
+
+    printf("Programming...\n");
+    for (uint32_t addr = 0; addr < cfi.size; addr += 2) {
+        uint16_t w = img[addr] | (img[addr + 1] << 8);
+        if (w != 0xffff && flash_program_word(d, &cfi, addr, w) < 0)
+            goto out_fd;
+        if (!(addr & 0xffff)) {
+            printf("\r  %3u%%", (unsigned)((uint64_t)addr * 100 / cfi.size));
+            fflush(stdout);
+        }
+    }
+    printf("\r  100%%\n");
+
+    printf("Verifying...\n");
+    flash_read_all(d, &cfi, verify);
+    for (uint32_t i = 0; i < cfi.size; i++) {
+        if (img[i] != verify[i]) {
+            fprintf(stderr, "Verify failed at 0x%x: wrote %02x, read %02x\n",
+                    i, img[i], verify[i]);
+            goto out_fd;
+        }
+    }
+    printf("Flash written from %s. The IOC is halted; use reset.\n",
+           filename);
+    ret = 0;
+
+out_fd:
+    close(fd);
+    free(img);
+    free(verify);
+    flash_close(d);
+    return ret;
+}
+
 static int do_unbind(lsi_dev_t *d)
 {
     return lsi_unbind_driver(d);
@@ -1178,6 +1772,14 @@ static void usage(char *argv0)
     fprintf(stderr, "    Reset the adapter and boot the specified firmware\n");
     fprintf(stderr, "    directly from host memory. Note: requires HugeTLB\n");
     fprintf(stderr, "    and is not compatible with IOMMUs.\n");
+    fprintf(stderr, " *readflash <flash.bin>\n");
+    fprintf(stderr, "    Halt the IOC and dump the whole flash chip.\n");
+    fprintf(stderr, " *cleanflash\n");
+    fprintf(stderr, "    Halt the IOC and erase the whole flash chip, like\n");
+    fprintf(stderr, "    MegaRec -cleanflash. Back it up with readflash first!\n");
+    fprintf(stderr, " *writeflash <flash.bin>\n");
+    fprintf(stderr, "    Halt the IOC, erase the flash and program a full raw\n");
+    fprintf(stderr, "    image (as saved by readflash), then verify it.\n");
     fprintf(stderr, " *unbind\n");
     fprintf(stderr, "    Unbind the kernel driver from the PCI device.\n");
     fprintf(stderr, " *rescan\n");
@@ -1221,6 +1823,12 @@ int main(int argc, char **argv)
         return !!do_halt(&dev);
     } else if (!strcmp(argv[2], "hostboot") && argc == 4) {
         return !!do_hostboot(&dev, argv[3]);
+    } else if (!strcmp(argv[2], "readflash") && argc == 4) {
+        return !!do_readflash(&dev, argv[3]);
+    } else if (!strcmp(argv[2], "cleanflash") && argc == 3) {
+        return !!do_cleanflash(&dev);
+    } else if (!strcmp(argv[2], "writeflash") && argc == 4) {
+        return !!do_writeflash(&dev, argv[3]);
     } else if (!strcmp(argv[2], "unbind")) {
         return !!do_unbind(&dev);
     } else if (!strcmp(argv[2], "rescan")) {

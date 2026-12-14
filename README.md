@@ -37,6 +37,63 @@ SAS3.5 and newer chips (SAS34xx/35xx/38xx, Ventura/Aero MegaRAID) are refused:
 MegaRec's SAS3 path does not cover them, their layout is unknown, and they only
 run signed firmware anyway. `halt`/`hostboot` have only been tested on SAS2008.
 
+### Flash access (experimental, untested on hardware)
+
+`readflash`, `cleanflash` and `writeflash` give Linux the flash access that
+otherwise needs `megarec -cleanflash` under DOS. They follow MegaRec's flash
+path for SAS2208/2308/SAS3 (and its SAS2008 variant):
+
+* The flash is a parallel CFI NOR chip on a 16-bit bus at chip address
+  `FE000000` (`60:FE000000` on SAS3).
+* The host reaches it through the second memory BAR (BAR3 on SAS2008/SAS3008),
+  a window whose chip-side base is set in MMIO `0x1030` (low) / `0x1034`
+  (high) and enabled by MMIO `0x1038` bit 0. Larger chips are paged through
+  the window.
+* Before that, MegaRec writes the flash controller: chip `C20C2200` =
+  `3371011F` and `C20C2060` = 2 (SAS2208/2308/SAS3), or `C20C3010` |=
+  `33710016` and `C20C3060` = 2 (SAS2008 class).
+* The chip is identified with a CFI query; Intel (0x0001/0x0003) and AMD
+  (0x0002) command sets are supported. Anything else is refused.
+
+All three halt the IOC first (like `halt`), so the firmware cannot touch the
+flash meanwhile; the card stays halted afterwards. If the flash window turns
+out not to work while the IOC is held in reset, `LSIREC_FLASH_NOHALT=1` only
+unbinds the driver instead, which is closer to what MegaRec does under DOS.
+
+`readflash` is the safe one: run it first and look at the dump. If the CFI
+query fails, nothing has been written. `writeflash` only takes a full raw
+image of the chip (what `readflash` produces), not a firmware `.bin`; it is
+for restoring a backup.
+
+### Crossflashing a SAS3 MegaRAID card to IT mode from Linux (UNTESTED)
+
+For example a Fujitsu CP400i (SAS3008 iMR) to LSI 9300-8i IT. Every step
+here is untested on real hardware; have a DOS/EFI fallback ready.
+
+    # ./lsirec 0000:01:00.0 info
+    # ./lsirec 0000:01:00.0 readsbr sbr_backup.bin
+    # ./lsirec 0000:01:00.0 readflash flash_backup.bin
+
+Keep both backups. Compare `sbr_backup.bin` with a known SBR for the card
+before going on.
+
+    # ./lsirec 0000:01:00.0 writesbr sbr_it.bin
+    # ./lsirec 0000:01:00.0 cleanflash
+    # ./lsirec 0000:01:00.0 hostboot SAS9300_8i_IT.bin
+    # ./lsirec 0000:01:00.0 rescan
+
+`sbr_it.bin` is an IT-mode SBR for the chip (device ID 0x0097 for SAS3008).
+If `hostboot` works, mpt3sas binds to the card and Broadcom's Linux
+`sas3flash` can flash it properly:
+
+    # sas3flash -o -f SAS9300_8i_IT.bin [-b mptsas3.rom]
+    # sas3flash -o -sasadd 500605bxxxxxxxxx
+    # ./lsirec 0000:01:00.0 reset
+    # ./lsirec 0000:01:00.0 rescan
+
+To go back: `writesbr sbr_backup.bin`, `writeflash flash_backup.bin`, then
+power cycle.
+
 Other changes in this branch:
 
 * The memory BAR is found from sysfs (first memory resource, like the Linux
@@ -47,7 +104,7 @@ Other changes in this branch:
 * The I2C controller reset wait times out instead of hanging forever.
 * Builds on non-x86 Linux (no `PAGE_SHIFT` from `sys/user.h`).
 * `make test` runs `tests/sim.c`, which builds lsirec against a register-level
-  model of the chip, I2C bus and EEPROM. It checks the protocol and the
+  model of the chip, I2C bus, EEPROM, flash window and CFI flash. It checks the protocol and the
   per-generation addresses as understood above; it is not a substitute for
   a hardware test.
 

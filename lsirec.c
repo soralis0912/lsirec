@@ -100,6 +100,7 @@ typedef struct {
     char pci_id[16];
 
     void *regs;
+    uint32_t regs_size;         // bytes of the register BAR mapped
     int bar_index;
 
     uint16_t vendor;
@@ -133,8 +134,18 @@ static uint32_t sim_read32(uint32_t offset);
 static void sim_write32(uint32_t offset, uint32_t data);
 #endif
 
+static void regs_check(lsi_dev_t *d, uint32_t offset)
+{
+    if (offset > d->regs_size - 4) {
+        fprintf(stderr, "BUG: register offset 0x%x outside the 0x%x bytes "
+                "mapped\n", offset, d->regs_size);
+        abort();
+    }
+}
+
 static uint32_t read32(lsi_dev_t *d, uint32_t offset)
 {
+    regs_check(d, offset);
 #ifdef LSIREC_SIM
     return sim_read32(offset);
 #endif
@@ -143,6 +154,7 @@ static uint32_t read32(lsi_dev_t *d, uint32_t offset)
 
 static void write32(lsi_dev_t *d, uint32_t offset, uint32_t data)
 {
+    regs_check(d, offset);
 #ifdef LSIREC_SIM
     sim_write32(offset, data);
     return;
@@ -268,7 +280,7 @@ static int read_sysfs_hex(const char *pci_id, const char *name, unsigned long *o
 // Linux drivers (mpt3sas, megaraid_sas) use the first memory BAR. That is
 // BAR1 on SAS2008/SAS3008 (BAR0 is I/O), but not on every chip, so look it
 // up instead of hardcoding resource1.
-static int find_mem_bar(const char *pci_id)
+static int find_mem_bar(const char *pci_id, uint64_t *size)
 {
     char path[128];
     unsigned long long start, end, flags;
@@ -284,6 +296,7 @@ static int find_mem_bar(const char *pci_id)
            fscanf(f, "%llx %llx %llx", &start, &end, &flags) == 3) {
         if ((flags & IORESOURCE_MEM) && end > start) {
             found = index;
+            *size = end - start + 1;
             break;
         }
         index++;
@@ -400,7 +413,8 @@ static int lsi_open(const char *pci_id, lsi_dev_t *d)
     if (lsi_select_gen(d) < 0)
         return -1;
 
-    d->bar_index = find_mem_bar(pci_id);
+    uint64_t bar_size = 0;
+    d->bar_index = find_mem_bar(pci_id, &bar_size);
     if (d->bar_index < 0)
         return -1;
 
@@ -416,7 +430,16 @@ static int lsi_open(const char *pci_id, lsi_dev_t *d)
         return fd;
     }
 
-    d->regs = mmap(NULL, 0x1000, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    // The flash window registers sit at 0x1030..0x1038, past the first
+    // page: map the whole register BAR (64 KiB on SAS2/SAS3).
+    if (bar_size < 0x1000) {
+        fprintf(stderr, "Register BAR%d is too small (0x%llx)\n",
+                d->bar_index, (unsigned long long)bar_size);
+        close(fd);
+        return -1;
+    }
+    d->regs_size = bar_size > 0x10000 ? 0x10000 : (uint32_t)bar_size;
+    d->regs = mmap(NULL, d->regs_size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
 
     if (d->regs == MAP_FAILED) {
         perror("mmap bar");

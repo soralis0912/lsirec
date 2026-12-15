@@ -1721,20 +1721,68 @@ static int do_writeflash(lsi_dev_t *d, const char *filename)
         goto out_fd;
     }
 
-    if (flash_erase_all(d, &cfi) < 0)
-        goto out_fd;
+    // Only touch the erase blocks that differ, so the areas the
+    // firmware keeps for itself (logs, configuration) stay as they are
+    // whenever the image carries them unchanged.
+    printf("Reading the current contents...\n");
+    flash_read_all(d, &cfi, verify);
 
-    printf("Programming...\n");
-    for (uint32_t addr = 0; addr < cfi.size; addr += 2) {
-        uint16_t w = img[addr] | (img[addr + 1] << 8);
-        if (w != 0xffff && flash_program_word(d, &cfi, addr, w) < 0)
-            goto out_fd;
-        if (!(addr & 0xffff)) {
-            printf("\r  %3u%%", (unsigned)((uint64_t)addr * 100 / cfi.size));
-            fflush(stdout);
+    uint32_t nblocks = 0, ndiff = 0, addr = 0;
+    for (int r = 0; r < cfi.nregions; r++) {
+        for (uint32_t b = 0; b < cfi.region[r].blocks; b++) {
+            uint32_t bs = cfi.region[r].block_size;
+            nblocks++;
+            if (memcmp(img + addr, verify + addr, bs)) {
+                printf("  block 0x%07x-0x%07x differs\n", addr, addr + bs - 1);
+                ndiff++;
+            }
+            addr += bs;
         }
     }
-    printf("\r  100%%\n");
+    printf("%u of %u blocks differ\n", ndiff, nblocks);
+
+    const char *dry = getenv("LSIREC_FLASH_DRYRUN");
+    if (dry && *dry && strcmp(dry, "0")) {
+        printf("LSIREC_FLASH_DRYRUN set: nothing written. The IOC is "
+               "halted; use reset.\n");
+        ret = 0;
+        goto out_fd;
+    }
+
+    addr = 0;
+    uint32_t done = 0;
+    for (int r = 0; r < cfi.nregions; r++) {
+        for (uint32_t b = 0; b < cfi.region[r].blocks; b++) {
+            uint32_t bs = cfi.region[r].block_size;
+            if (memcmp(img + addr, verify + addr, bs)) {
+                printf("\r  block 0x%07x: erase", addr);
+                fflush(stdout);
+                if (flash_erase_block(d, &cfi, addr) < 0)
+                    goto out_fd;
+                flash_read_mode(d, &cfi);
+                for (uint32_t a = addr; a < addr + bs; a += 2) {
+                    uint16_t v = flash_r16(d, a);
+                    if (v != 0xffff) {
+                        fprintf(stderr, "\nBlank check failed at 0x%x: "
+                                "0x%04x\n", a, v);
+                        goto out_fd;
+                    }
+                }
+                printf(", program");
+                fflush(stdout);
+                for (uint32_t a = addr; a < addr + bs; a += 2) {
+                    uint16_t w = img[a] | (img[a + 1] << 8);
+                    if (w != 0xffff && flash_program_word(d, &cfi, a, w) < 0)
+                        goto out_fd;
+                }
+                done++;
+                printf(" (%u/%u)", done, ndiff);
+                fflush(stdout);
+            }
+            addr += bs;
+        }
+    }
+    printf("\n");
 
     printf("Verifying...\n");
     flash_read_all(d, &cfi, verify);
@@ -1801,8 +1849,10 @@ static void usage(char *argv0)
     fprintf(stderr, "    Halt the IOC and erase the whole flash chip, like\n");
     fprintf(stderr, "    MegaRec -cleanflash. Back it up with readflash first!\n");
     fprintf(stderr, " *writeflash <flash.bin>\n");
-    fprintf(stderr, "    Halt the IOC, erase the flash and program a full raw\n");
-    fprintf(stderr, "    image (as saved by readflash), then verify it.\n");
+    fprintf(stderr, "    Halt the IOC, then erase and program the erase blocks\n");
+    fprintf(stderr, "    that differ from a full raw image (as saved by\n");
+    fprintf(stderr, "    readflash), and verify the whole flash.\n");
+    fprintf(stderr, "    LSIREC_FLASH_DRYRUN=1 only lists the blocks.\n");
     fprintf(stderr, " *unbind\n");
     fprintf(stderr, "    Unbind the kernel driver from the PCI device.\n");
     fprintf(stderr, " *rescan\n");

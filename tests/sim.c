@@ -68,6 +68,7 @@ static struct {
     enum { F_READ, F_CFI, F_STATUS, F_PROG, F_UNLOCK, F_ERASE } fl_mode;
     int amd_seq;                /* AMD unlock cycle tracking */
     int amd_erase_setup;
+    int n_erases;
     int amd_program;
     uint16_t fl_status;
     uint8_t fl[256 * 1024];
@@ -154,6 +155,7 @@ static void fl_erase(int blk)
     uint32_t start, len;
     fl_block_range(blk, &start, &len);
     memset(S.fl + start, 0xff, len);
+    S.n_erases++;
 }
 
 static void fl_write16(uint32_t a, uint16_t v)
@@ -680,6 +682,29 @@ static void test_flash(const char *name, int gen, uint16_t device,
     CHECK(run("writeflash", "img.bin", NULL) == 0, "writeflash succeeds");
     CHECK(!memcmp(S.fl, want, FL_SIZE), "flash holds the image");
     CHECK(S.fl_mode == F_READ, "flash left in read-array mode");
+
+    /* Same image again: nothing to erase */
+    S.n_erases = 0;
+    CHECK(run("writeflash", "img.bin", NULL) == 0, "rewrite succeeds");
+    CHECK(S.n_erases == 0, "identical image erases no block");
+
+    /* One byte changed in the last block: only that block is erased,
+       the rest of the flash is left alone */
+    want[FL_SIZE - 3] ^= 0x5a;
+    write_file("img.bin", want, FL_SIZE);
+    S.n_erases = 0;
+    CHECK(run("writeflash", "img.bin", NULL) == 0, "partial write succeeds");
+    CHECK(S.n_erases == 1, "only the changed block erased (%d)", S.n_erases);
+    CHECK(!memcmp(S.fl, want, FL_SIZE), "flash holds the changed image");
+
+    /* Dry run changes nothing */
+    want[0] ^= 0xa5;
+    write_file("img.bin", want, FL_SIZE);
+    setenv("LSIREC_FLASH_DRYRUN", "1", 1);
+    S.n_erases = 0;
+    CHECK(run("writeflash", "img.bin", NULL) == 0, "dry run succeeds");
+    unsetenv("LSIREC_FLASH_DRYRUN");
+    CHECK(S.n_erases == 0 && S.fl[0] != want[0], "dry run wrote nothing");
 }
 
 int main(void)

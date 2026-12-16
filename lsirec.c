@@ -2150,8 +2150,9 @@ static int save_backup(int n, const uint8_t *buf, int len)
     return 0;
 }
 
-// Write a modified page to NVRAM after saving the current one, then read the
-// NVRAM copy back and compare.
+// Write a modified page to NVRAM after saving the old NVRAM copy, then read
+// it back and compare. The set* commands edit the NVRAM copy rather than the
+// current page, so changes made earlier without a reset in between are kept.
 static int mfg_update(mpt_ctl_t *m, int n, const uint8_t *orig, uint8_t *buf,
                       int len)
 {
@@ -2205,7 +2206,7 @@ static int do_setsasaddr(mpt_ctl_t *m, const char *arg)
                 "with 5 (NAA 5), e.g. 500605b012345678\n", arg);
         return -1;
     }
-    int len = mfg_read(m, 5, 0, orig);
+    int len = mfg_read(m, 5, 1, orig);
     if (len < 0)
         return -1;
     print_mfg5(orig, len);
@@ -2227,21 +2228,24 @@ static int do_setsasaddr(mpt_ctl_t *m, const char *arg)
     return mfg_update(m, 5, orig, buf, len);
 }
 
-static int do_settracer(mpt_ctl_t *m, const char *arg)
+// Set one 16-character string field of Manufacturing page 0
+// (BoardAssembly at 0x2C, BoardTracerNumber at 0x3C).
+static int set_mfg0_string(mpt_ctl_t *m, int field, const char *name,
+                           const char *arg)
 {
     uint8_t orig[MFG_PAGE_MAX], buf[MFG_PAGE_MAX];
     size_t slen = strlen(arg);
 
     if (slen == 0 || slen > 16) {
-        fprintf(stderr, "The tracer number is 1 to 16 characters\n");
+        fprintf(stderr, "%s is 1 to 16 characters\n", name);
         return -1;
     }
     for (size_t i = 0; i < slen; i++)
         if (!isprint((unsigned char)arg[i])) {
-            fprintf(stderr, "The tracer number must be printable ASCII\n");
+            fprintf(stderr, "%s must be printable ASCII\n", name);
             return -1;
         }
-    int len = mfg_read(m, 0, 0, orig);
+    int len = mfg_read(m, 0, 1, orig);
     if (len < 0)
         return -1;
     if (len < 0x4C) {
@@ -2250,10 +2254,20 @@ static int do_settracer(mpt_ctl_t *m, const char *arg)
     }
     print_mfg0(orig, len);
     memcpy(buf, orig, len);
-    memset(buf + 0x3C, 0, 16);
-    memcpy(buf + 0x3C, arg, slen);
-    printf("New BoardTracerNumber: \"%s\"\n", arg);
+    memset(buf + field, 0, 16);
+    memcpy(buf + field, arg, slen);
+    printf("New %s: \"%s\"\n", name, arg);
     return mfg_update(m, 0, orig, buf, len);
+}
+
+static int do_settracer(mpt_ctl_t *m, const char *arg)
+{
+    return set_mfg0_string(m, 0x3C, "BoardTracerNumber", arg);
+}
+
+static int do_setassembly(mpt_ctl_t *m, const char *arg)
+{
+    return set_mfg0_string(m, 0x2C, "BoardAssembly", arg);
 }
 
 static int do_readmfg(mpt_ctl_t *m, const char *nstr, const char *filename)
@@ -2508,6 +2522,8 @@ static int mfg_main(int argc, char **argv)
         ret = do_setsasaddr(&m, argv[3]);
     else if (!strcmp(argv[2], "settracer") && argc == 4)
         ret = do_settracer(&m, argv[3]);
+    else if (!strcmp(argv[2], "setassembly") && argc == 4)
+        ret = do_setassembly(&m, argv[3]);
     else if (!strcmp(argv[2], "upload") && argc == 5)
         ret = do_upload(&m, argv[3], argv[4]);
     else if (!strcmp(argv[2], "readmfg") && argc == 5)
@@ -2525,7 +2541,7 @@ static int mfg_main(int argc, char **argv)
 static int is_mfg_op(const char *op)
 {
     return !strcmp(op, "mfginfo") || !strcmp(op, "setsasaddr") ||
-           !strcmp(op, "settracer") || !strcmp(op, "readmfg") ||
+           !strcmp(op, "settracer") || !strcmp(op, "setassembly") || !strcmp(op, "readmfg") ||
            !strcmp(op, "writemfg") || !strcmp(op, "upload");
 }
 
@@ -2593,6 +2609,8 @@ static void usage(char *argv0)
     fprintf(stderr, "    Set the SAS address (sas3flash -o -sasadd).\n");
     fprintf(stderr, "  settracer <number>\n");
     fprintf(stderr, "    Set the board tracer number (sas3flash -o -tracer).\n");
+    fprintf(stderr, "  setassembly <number>\n");
+    fprintf(stderr, "    Set the board assembly number (sas3flash -o -assem).\n");
     fprintf(stderr, "  upload <region> <file>\n");
     fprintf(stderr, "    Have the firmware read a flash region back (sas3flash\n");
     fprintf(stderr, "    -ufirm / -ubios). Regions: fw, bios, fwcur, fwbackup,\n");

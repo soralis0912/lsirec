@@ -891,6 +891,12 @@ static void test_mfg(void)
     CHECK(!memcmp(S.mfg[0][1] + 0x1C, "SAS9300-8i", 10), "board name kept");
     CHECK(count_backups(0), "old page 0 saved to a file");
 
+    printf("== setassembly writes BoardAssembly only\n");
+    CHECK(run("setassembly", "A3C40174126", NULL) == 0, "setassembly succeeds");
+    CHECK(!memcmp(S.mfg[0][1] + 0x2C, "A3C40174126\0\0\0\0\0", 16),
+          "assembly in NVRAM");
+    CHECK(!memcmp(S.mfg[0][1] + 0x3C, "48335740", 8), "tracer kept");
+
     printf("== Bad arguments are refused before anything is written\n");
     mfg_setup(1);
     memcpy(before, S.mfg, sizeof(before));

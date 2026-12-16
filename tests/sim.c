@@ -18,6 +18,7 @@
  */
 #define LSIREC_SIM
 #define SYSFS_PCI_DEVICES "sim-sysfs"
+#define MPT_CTL_DIR "sim-dev"
 #define main lsirec_main
 #include "../lsirec.c"
 #undef main
@@ -75,6 +76,13 @@ static struct {
     int fl_locked[64];
     int lock_stuck;
     uint8_t cfi[0x60];
+
+    /* Manufacturing pages 0 and 5 behind the mpt3sas control device:
+       [page][0 = current, 1 = NVRAM] */
+    uint8_t mfg[2][2][512];
+    int mfg_len[2];
+    int mfg_refuse_write;
+    int mpt_calls;
 } S;
 
 static uint32_t hw_chip_high(void);
@@ -707,6 +715,171 @@ static void test_flash(const char *name, int gen, uint16_t device,
     CHECK(S.n_erases == 0 && S.fl[0] != want[0], "dry run wrote nothing");
 }
 
+
+/* ---- mpt3sas control device model (Manufacturing pages 0 and 5) ---- */
+
+static void mfg_init(void)
+{
+    uint8_t *p0 = S.mfg[0][0], *p5 = S.mfg[1][0];
+
+    S.mfg_len[0] = 0x4C;
+    p0[0] = 0x00; p0[1] = 0x4C / 4; p0[2] = 0; p0[3] = 0x29;
+    memcpy(p0 + 0x04, "LSISAS3008", 10);
+    memcpy(p0 + 0x14, "ALL", 3);
+    memcpy(p0 + 0x1C, "SAS9300-8i", 10);
+
+    S.mfg_len[1] = 0x110;
+    p5[0] = 0x03; p5[1] = 0x110 / 4; p5[2] = 5; p5[3] = 0x29;
+    p5[4] = 8;
+    for (int i = 0; i < 8; i++) {
+        uint64_t w = 0x5003048001b0d982ULL + i;
+        memcpy(p5 + 0x10 + 16 * i, &w, 8);
+    }
+    memcpy(S.mfg[0][1], S.mfg[0][0], sizeof(S.mfg[0][0]));
+    memcpy(S.mfg[1][1], S.mfg[1][0], sizeof(S.mfg[1][0]));
+}
+
+static int sim_mpt_ioctl(int fd, unsigned long req, void *arg)
+{
+    struct mpt_ioctl_command *c = arg;
+    uint8_t *mf = c->mf, *reply = c->reply_frame_buf_ptr;
+    uint16_t status = 0;
+
+    (void)fd;
+    S.mpt_calls++;
+    assert(req == MPT_IOCTL_COMMAND);
+    assert(c->data_sge_offset * 4 == MPI2_CONFIG_REQ_SIZE);
+    assert(mf[3] == MPI2_FUNCTION_CONFIG);
+
+    int n = mf[0x16];
+    int pg = n == 0 ? 0 : n == 5 ? 1 : -1;
+    memset(reply, 0, c->max_reply_bytes);
+    reply[3] = MPI2_FUNCTION_CONFIG;
+    if ((mf[0x17] & 0x0f) != MPI2_CONFIG_PAGETYPE_MANUFACTURING || pg < 0 ||
+        c->hdr.ioc_number != 3) {
+        status = 0x0022;                    /* CONFIG_INVALID_PAGE */
+    } else {
+        uint8_t *cur = S.mfg[pg][0], *nv = S.mfg[pg][1];
+        int len = S.mfg_len[pg];
+        switch (mf[0]) {
+        case MPI2_CONFIG_ACTION_PAGE_HEADER:
+            break;
+        case MPI2_CONFIG_ACTION_PAGE_READ_CURRENT:
+        case MPI2_CONFIG_ACTION_PAGE_READ_NVRAM:
+            assert(c->data_in_size == (uint32_t)len);
+            memcpy(c->data_in_buf_ptr, mf[0] == 1 ? cur : nv, len);
+            break;
+        case MPI2_CONFIG_ACTION_PAGE_WRITE_NVRAM:
+            assert(c->data_out_size == (uint32_t)len);
+            if (S.mfg_refuse_write)
+                status = 0x0020;            /* CONFIG_INVALID_ACTION */
+            else
+                memcpy(nv, c->data_out_buf_ptr, len);
+            break;
+        default:
+            status = 0x0020;
+        }
+        memcpy(reply + 0x14, cur, 4);
+    }
+    memcpy(reply + 0x0E, &status, 2);
+    return 0;
+}
+
+static void mfg_setup(int bound)
+{
+    char cmd[256];
+    mfg_init();
+    S.mfg_refuse_write = 0;
+    S.mpt_calls = 0;
+    snprintf(cmd, sizeof(cmd), "rm -rf sim-dev sim-sysfs/" PCI_ID "/host3 mfg0-*.bin mfg5-*.bin");
+    assert(system(cmd) == 0);
+    mkdir("sim-dev", 0755);
+    write_file("sim-dev/mpt3ctl", "", 0);
+    write_file("sim-dev/mpt2ctl", "", 0);
+    if (bound) {
+        mkdir("sim-sysfs/" PCI_ID "/host3", 0755);
+        mkdir("sim-sysfs/" PCI_ID "/host3/scsi_host", 0755);
+        mkdir("sim-sysfs/" PCI_ID "/host3/scsi_host/host3", 0755);
+        write_file("sim-sysfs/" PCI_ID "/host3/scsi_host/host3/unique_id", "3\n", 2);
+    }
+}
+
+static int count_backups(int n)
+{
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "ls mfg%d-*.bin >/dev/null 2>&1", n);
+    return system(cmd) == 0;
+}
+
+static uint64_t mfg5_wwid(int which, int phy)
+{
+    uint64_t w;
+    memcpy(&w, S.mfg[1][which] + 0x10 + 16 * phy, 8);
+    return w;
+}
+
+static void test_mfg(void)
+{
+    static uint8_t before[2][2][512];
+    uint8_t buf[512];
+
+    printf("== Manufacturing pages: mfginfo reads through the control device\n");
+    setup(3, 0x0097, 0x0, 1024);
+    mfg_setup(1);
+    CHECK(run("mfginfo", NULL, NULL) == 0, "mfginfo succeeds");
+    CHECK(S.mpt_calls >= 4, "config requests sent (%d)", S.mpt_calls);
+    CHECK(!S.halted, "IOC left running");
+
+    printf("== setsasaddr writes every phy, counting up from the base\n");
+    CHECK(run("setsasaddr", "50030057:0233ff00", NULL) == 0, "setsasaddr succeeds");
+    int ok = 1;
+    for (int i = 0; i < 8; i++)
+        ok &= mfg5_wwid(1, i) == 0x500300570233ff00ULL + i;
+    CHECK(ok, "NVRAM WWIDs are base+phy");
+    CHECK(mfg5_wwid(0, 0) == 0x5003048001b0d982ULL, "current page untouched");
+    CHECK(S.mfg[1][1][4] == 8 && S.mfg[1][1][0] == 3, "rest of the page kept");
+    CHECK(count_backups(5), "old page 5 saved to a file");
+
+    printf("== settracer writes BoardTracerNumber only\n");
+    CHECK(run("settracer", "48335740", NULL) == 0, "settracer succeeds");
+    CHECK(!memcmp(S.mfg[0][1] + 0x3C, "48335740\0\0\0\0\0\0\0\0", 16),
+          "tracer in NVRAM");
+    CHECK(!memcmp(S.mfg[0][1] + 0x1C, "SAS9300-8i", 10), "board name kept");
+    CHECK(count_backups(0), "old page 0 saved to a file");
+
+    printf("== Bad arguments are refused before anything is written\n");
+    mfg_setup(1);
+    memcpy(before, S.mfg, sizeof(before));
+    CHECK(run("setsasaddr", "12345", NULL) != 0, "short address refused");
+    CHECK(run("setsasaddr", "4003005702330000", NULL) != 0, "non-NAA5 refused");
+    CHECK(run("setsasaddr", "500300570233ff0g", NULL) != 0, "non-hex refused");
+    CHECK(run("settracer", "12345678901234567", NULL) != 0, "17 chars refused");
+    CHECK(!memcmp(before, S.mfg, sizeof(before)), "pages untouched");
+
+    printf("== A write the firmware refuses is reported\n");
+    S.mfg_refuse_write = 1;
+    CHECK(run("setsasaddr", "500300570233ff00", NULL) != 0, "setsasaddr fails");
+    CHECK(!memcmp(before, S.mfg, sizeof(before)), "pages untouched");
+    S.mfg_refuse_write = 0;
+
+    printf("== readmfg / writemfg round trip\n");
+    CHECK(run("readmfg", "5", "page5.bin") == 0, "readmfg succeeds");
+    CHECK(read_file("page5.bin", buf, sizeof(buf)) == 0x110 &&
+          !memcmp(buf, S.mfg[1][0], 0x110), "file holds page 5");
+    buf[0x10] ^= 0x01;
+    write_file("page5.bin", buf, 0x110);
+    CHECK(run("writemfg", "5", "page5.bin") == 0, "writemfg succeeds");
+    CHECK(!memcmp(S.mfg[1][1], buf, 0x110), "NVRAM holds the file");
+    write_file("page5.bin", buf, 0x100);
+    CHECK(run("writemfg", "5", "page5.bin") != 0, "wrong-size file refused");
+
+    printf("== Without a bound driver nothing is sent\n");
+    mfg_setup(0);
+    CHECK(run("mfginfo", NULL, NULL) != 0, "mfginfo fails");
+    CHECK(S.mpt_calls == 0, "no requests sent");
+    assert(system("rm -rf sim-dev mfg0-*.bin mfg5-*.bin page5.bin") == 0);
+}
+
 int main(void)
 {
     /* CP400i (SAS3008 iMR), the case that motivated this */
@@ -788,6 +961,8 @@ int main(void)
     setup(3, 0x005f, 0x0, 1024);
     S.lock_stuck = 1;
     CHECK(run("cleanflash", NULL, NULL) != 0, "cleanflash fails");
+
+    test_mfg();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "PASSED",
            failures, failures == 1 ? "" : "s");

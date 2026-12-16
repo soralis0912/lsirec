@@ -8,6 +8,10 @@
 #include <sys/errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <ctype.h>
+#include <time.h>
+#include <sys/ioctl.h>
 
 #define MPI2_DOORBELL               0x00
 
@@ -1805,6 +1809,525 @@ out_fd:
     return ret;
 }
 
+
+/*
+ * Manufacturing pages through the running firmware.
+ *
+ * sas2flash/sas3flash set the SAS address (-sasadd) and the board tracer
+ * number (-tracer) by rewriting Manufacturing pages 5 and 0 with MPI CONFIG
+ * requests. Linux lets root send the same requests through the mpt3sas
+ * control device (/dev/mpt3ctl, /dev/mpt2ctl for SAS2), so these operations
+ * leave the IOC running and do not touch the registers or the flash window.
+ */
+
+#ifndef MPT_CTL_DIR
+#define MPT_CTL_DIR             "/dev"
+#endif
+
+struct mpt_ioctl_header {
+    uint32_t ioc_number;
+    uint32_t port_number;
+    uint32_t max_data_size;
+};
+
+/* struct mpt3_ioctl_command from drivers/scsi/mpt3sas/mpt3sas_ctl.h */
+struct mpt_ioctl_command {
+    struct mpt_ioctl_header hdr;
+    uint32_t timeout;
+    void *reply_frame_buf_ptr;
+    void *data_in_buf_ptr;
+    void *data_out_buf_ptr;
+    void *sense_data_ptr;
+    uint32_t max_reply_bytes;
+    uint32_t data_in_size;
+    uint32_t data_out_size;
+    uint32_t max_sense_bytes;
+    uint32_t data_sge_offset;
+    uint8_t mf[1];
+};
+
+#define MPT_IOCTL_COMMAND       _IOWR('L', 20, struct mpt_ioctl_command)
+
+#define MPI2_FUNCTION_CONFIG                0x04
+#define MPI2_CONFIG_ACTION_PAGE_HEADER      0x00
+#define MPI2_CONFIG_ACTION_PAGE_READ_CURRENT 0x01
+#define MPI2_CONFIG_ACTION_PAGE_WRITE_CURRENT 0x02
+#define MPI2_CONFIG_ACTION_PAGE_WRITE_NVRAM 0x04
+#define MPI2_CONFIG_ACTION_PAGE_READ_NVRAM  0x06
+#define MPI2_CONFIG_PAGETYPE_MANUFACTURING  0x09
+#define MPI2_CONFIG_PAGETYPE_MASK           0x0F
+#define MPI2_CONFIG_PAGEATTR_MASK           0xF0
+
+#define MPI2_CONFIG_REQ_SIZE    0x1C    // up to the page buffer SGE
+#define MPI2_REPLY_IOCSTATUS    0x0E
+#define MPI2_REPLY_LOGINFO      0x10
+#define MPI2_REPLY_HEADER       0x14
+#define MPI2_IOCSTATUS_MASK     0x7FFF
+
+#define MFG_PAGE_MAX            1024
+
+typedef struct {
+    int fd;
+    uint32_t ioc;
+} mpt_ctl_t;
+
+#ifdef LSIREC_SIM
+static int sim_mpt_ioctl(int fd, unsigned long req, void *arg);
+#define mpt_ioctl sim_mpt_ioctl
+#else
+#define mpt_ioctl ioctl
+#endif
+
+// mpt3sas sets the SCSI host's unique_id to its IOC number, which is what
+// the control device wants in ioc_number.
+static int mpt_find_ioc(const char *pci_id, uint32_t *ioc)
+{
+    char path[600];
+    snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s", pci_id);
+    DIR *dir = opendir(path);
+    if (!dir) {
+        perror(path);
+        return -1;
+    }
+    struct dirent *e;
+    int found = -1;
+    while ((e = readdir(dir))) {
+        if (strncmp(e->d_name, "host", 4) || !isdigit((unsigned char)e->d_name[4]))
+            continue;
+        snprintf(path, sizeof(path), SYSFS_PCI_DEVICES "/%s/%s/scsi_host/%s/unique_id",
+                 pci_id, e->d_name, e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            continue;
+        unsigned int id;
+        if (fscanf(f, "%u", &id) == 1) {
+            *ioc = id;
+            found = 0;
+        }
+        fclose(f);
+        break;
+    }
+    closedir(dir);
+    if (found < 0)
+        fprintf(stderr, "%s has no SCSI host. Is the mpt3sas driver bound to "
+                "it and the firmware running?\n", pci_id);
+    return found;
+}
+
+static int mpt_open(const char *pci_id, mpt_ctl_t *m)
+{
+    unsigned long val;
+    char path[128];
+
+    if (read_sysfs_hex(pci_id, "vendor", &val) < 0)
+        return -1;
+    if (val != PCI_VENDOR_LSI) {
+        fprintf(stderr, "%s is not an LSI/Broadcom device\n", pci_id);
+        return -1;
+    }
+    if (read_sysfs_hex(pci_id, "device", &val) < 0)
+        return -1;
+    int sas3 = is_sas3_device(val) || is_sas35_device(val);
+    if (mpt_find_ioc(pci_id, &m->ioc) < 0)
+        return -1;
+
+    snprintf(path, sizeof(path), MPT_CTL_DIR "/%s", sas3 ? "mpt3ctl" : "mpt2ctl");
+    m->fd = open(path, O_RDWR);
+    if (m->fd < 0) {
+        perror(path);
+        return -1;
+    }
+    printf("PCI %04x:%04lx, mpt3sas IOC %u via %s\n", PCI_VENDOR_LSI, val,
+           m->ioc, path);
+    return 0;
+}
+
+// Send one CONFIG request. hdr is the 4-byte page header (in/out).
+// Returns the IOCStatus, or -1 if the request could not be sent.
+static int mpt_config(mpt_ctl_t *m, uint8_t action, uint8_t hdr[4],
+                      uint32_t page_address, void *buf, uint32_t len)
+{
+    union {
+        struct mpt_ioctl_command cmd;
+        uint8_t raw[sizeof(struct mpt_ioctl_command) + 64];
+    } u;
+    uint8_t reply[64];
+
+    memset(&u, 0, sizeof(u));
+    memset(reply, 0xff, sizeof(reply));
+
+    uint8_t *mf = u.cmd.mf;
+    mf[0x00] = action;
+    mf[0x03] = MPI2_FUNCTION_CONFIG;
+    memcpy(mf + 0x14, hdr, 4);
+    memcpy(mf + 0x18, &page_address, 4);
+
+    u.cmd.hdr.ioc_number = m->ioc;
+    u.cmd.timeout = 10;
+    u.cmd.reply_frame_buf_ptr = reply;
+    u.cmd.max_reply_bytes = sizeof(reply);
+    u.cmd.data_sge_offset = MPI2_CONFIG_REQ_SIZE / 4;
+    if (action == MPI2_CONFIG_ACTION_PAGE_WRITE_NVRAM ||
+        action == MPI2_CONFIG_ACTION_PAGE_WRITE_CURRENT) {
+        u.cmd.data_out_buf_ptr = buf;
+        u.cmd.data_out_size = len;
+    } else if (len) {
+        u.cmd.data_in_buf_ptr = buf;
+        u.cmd.data_in_size = len;
+    }
+
+    if (mpt_ioctl(m->fd, MPT_IOCTL_COMMAND, &u.cmd) < 0) {
+        perror("MPT command ioctl");
+        return -1;
+    }
+
+    uint16_t status;
+    uint32_t loginfo;
+    memcpy(&status, reply + MPI2_REPLY_IOCSTATUS, 2);
+    memcpy(&loginfo, reply + MPI2_REPLY_LOGINFO, 4);
+    if (status == 0xffff) {
+        fprintf(stderr, "MPT command: no reply frame\n");
+        return -1;
+    }
+    status &= MPI2_IOCSTATUS_MASK;
+    if (status)
+        fprintf(stderr, "CONFIG action %d: IOCStatus 0x%04x, LogInfo 0x%08x\n",
+                action, status, loginfo);
+    memcpy(hdr, reply + MPI2_REPLY_HEADER, 4);
+    return status;
+}
+
+// Read Manufacturing page n (current or NVRAM copy). Returns its length.
+static int mfg_read(mpt_ctl_t *m, int n, int nvram, uint8_t *buf)
+{
+    uint8_t hdr[4] = { 0, 0, n, MPI2_CONFIG_PAGETYPE_MANUFACTURING };
+
+    if (mpt_config(m, MPI2_CONFIG_ACTION_PAGE_HEADER, hdr, 0, NULL, 0))
+        return -1;
+    int len = hdr[1] * 4;
+    if (len < 4 || len > MFG_PAGE_MAX) {
+        fprintf(stderr, "Manufacturing page %d: bad length %d\n", n, len);
+        return -1;
+    }
+    memset(buf, 0, len);
+    if (mpt_config(m, nvram ? MPI2_CONFIG_ACTION_PAGE_READ_NVRAM :
+                   MPI2_CONFIG_ACTION_PAGE_READ_CURRENT, hdr, 0, buf, len))
+        return -1;
+    return len;
+}
+
+static int mfg_write(mpt_ctl_t *m, int n, uint8_t *buf, int len)
+{
+    uint8_t hdr[4] = { 0, 0, n, MPI2_CONFIG_PAGETYPE_MANUFACTURING };
+
+    if (mpt_config(m, MPI2_CONFIG_ACTION_PAGE_HEADER, hdr, 0, NULL, 0))
+        return -1;
+    if (hdr[1] * 4 != len || buf[2] != n ||
+        (buf[3] & MPI2_CONFIG_PAGETYPE_MASK) != MPI2_CONFIG_PAGETYPE_MANUFACTURING) {
+        fprintf(stderr, "Manufacturing page %d: the data does not match the "
+                "page header (%d bytes, firmware says %d)\n", n, len, hdr[1] * 4);
+        return -1;
+    }
+    // The page buffer carries the header as the firmware reported it
+    memcpy(buf, hdr, 4);
+    if (mpt_config(m, MPI2_CONFIG_ACTION_PAGE_WRITE_NVRAM, hdr, 0, buf, len))
+        return -1;
+    return 0;
+}
+
+static void print_str(const char *name, const uint8_t *p, int len)
+{
+    printf("  %-18s \"", name);
+    for (int i = 0; i < len && p[i]; i++)
+        putchar(isprint(p[i]) ? p[i] : '.');
+    printf("\"\n");
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static void print_mfg0(const uint8_t *p, int len)
+{
+    printf("Manufacturing page 0 (version %d, %d bytes):\n", p[0], len);
+    if (len < 0x4C)
+        return;
+    print_str("ChipName", p + 0x04, 16);
+    print_str("ChipRevision", p + 0x14, 8);
+    print_str("BoardName", p + 0x1C, 16);
+    print_str("BoardAssembly", p + 0x2C, 16);
+    print_str("BoardTracerNumber", p + 0x3C, 16);
+}
+
+static void print_mfg5(const uint8_t *p, int len)
+{
+    printf("Manufacturing page 5 (version %d, %d bytes):\n", p[0], len);
+    if (len < 0x10)
+        return;
+    int nphys = p[4];
+    printf("  NumPhys            %d\n", nphys);
+    for (int i = 0; i < nphys && 0x10 + 16 * (i + 1) <= len; i++) {
+        const uint8_t *e = p + 0x10 + 16 * i;
+        printf("  Phy %-2d WWID %016llx DeviceName %016llx\n", i,
+               (unsigned long long)get64(e), (unsigned long long)get64(e + 8));
+    }
+}
+
+static void hexdump(const uint8_t *p, int len)
+{
+    for (int i = 0; i < len; i += 16) {
+        printf("  %04x:", i);
+        for (int j = i; j < i + 16 && j < len; j++)
+            printf(" %02x", p[j]);
+        printf("\n");
+    }
+}
+
+// Bytes of a page that carry data. Page 5 is followed by stale bytes in the
+// firmware's NVRAM reads past the last phy entry, so only compare up to it.
+static int mfg_used_len(int n, const uint8_t *p, int len)
+{
+    if (n == 5 && len >= 0x10) {
+        int used = 0x10 + 16 * p[4];
+        if (used < len)
+            return used;
+    }
+    return len;
+}
+
+static int do_mfginfo(mpt_ctl_t *m)
+{
+    uint8_t buf[MFG_PAGE_MAX], nv[MFG_PAGE_MAX];
+    int len;
+
+    for (int n = 0; n <= 5; n += 5) {
+        if ((len = mfg_read(m, n, 0, buf)) < 0)
+            return -1;
+        if (n == 0)
+            print_mfg0(buf, len);
+        else
+            print_mfg5(buf, len);
+        if (getenv("LSIREC_MFG_HEX"))
+            hexdump(buf, len);
+        int nvlen = mfg_read(m, n, 1, nv);
+        int used = mfg_used_len(n, buf, len);
+        if (nvlen == len && memcmp(nv + 4, buf + 4, used - 4)) {
+            printf("  NVRAM copy differs from the current page:\n");
+            if (n == 0)
+                print_mfg0(nv, nvlen);
+            else
+                print_mfg5(nv, nvlen);
+            if (getenv("LSIREC_MFG_HEX"))
+                hexdump(nv, nvlen);
+        }
+    }
+    return 0;
+}
+
+static int save_backup(int n, const uint8_t *buf, int len)
+{
+    char name[64];
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    snprintf(name, sizeof(name), "mfg%d-%04d%02d%02d-%02d%02d%02d.bin", n,
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
+    FILE *f = fopen(name, "wb");
+    if (!f || fwrite(buf, 1, len, f) != (size_t)len) {
+        perror(name);
+        if (f)
+            fclose(f);
+        return -1;
+    }
+    fclose(f);
+    printf("Saved the current page %d to %s\n", n, name);
+    return 0;
+}
+
+// Write a modified page to NVRAM after saving the current one, then read the
+// NVRAM copy back and compare.
+static int mfg_update(mpt_ctl_t *m, int n, const uint8_t *orig, uint8_t *buf,
+                      int len)
+{
+    uint8_t nv[MFG_PAGE_MAX];
+
+    if (save_backup(n, orig, len) < 0)
+        return -1;
+    if (mfg_write(m, n, buf, len) < 0) {
+        fprintf(stderr, "The firmware refused the write; nothing changed.\n");
+        return -1;
+    }
+    if (mfg_read(m, n, 1, nv) != len ||
+        memcmp(nv + 4, buf + 4, mfg_used_len(n, buf, len) - 4)) {
+        fprintf(stderr, "Read-back of the NVRAM copy does not match!\n");
+        return -1;
+    }
+    printf("Written and verified. It takes effect after the next reset or "
+           "reboot.\n");
+    return 0;
+}
+
+static int parse_sasaddr(const char *s, uint64_t *out)
+{
+    char hex[17];
+    int n = 0;
+
+    for (; *s; s++) {
+        if (*s == ':' || *s == '-')
+            continue;
+        if (!isxdigit((unsigned char)*s) || n == 16)
+            return -1;
+        hex[n++] = *s;
+    }
+    if (n != 16)
+        return -1;
+    hex[16] = 0;
+    *out = strtoull(hex, NULL, 16);
+    // NAA 5 (IEEE registered) is what every SAS HBA uses
+    if ((*out >> 60) != 5)
+        return -1;
+    return 0;
+}
+
+static int do_setsasaddr(mpt_ctl_t *m, const char *arg)
+{
+    uint8_t orig[MFG_PAGE_MAX], buf[MFG_PAGE_MAX];
+    uint64_t addr;
+
+    if (parse_sasaddr(arg, &addr) < 0) {
+        fprintf(stderr, "Bad SAS address '%s': want 16 hex digits starting "
+                "with 5 (NAA 5), e.g. 500605b012345678\n", arg);
+        return -1;
+    }
+    int len = mfg_read(m, 5, 0, orig);
+    if (len < 0)
+        return -1;
+    print_mfg5(orig, len);
+    int nphys = orig[4];
+    if (len < 0x10 + 16 * nphys || nphys == 0) {
+        fprintf(stderr, "Unexpected Manufacturing page 5 layout\n");
+        return -1;
+    }
+
+    // The firmware keeps one WWID per phy, counting up from the base
+    // address (phy 0 is the address the host sees). Keep that layout.
+    // DeviceName is left as it is.
+    memcpy(buf, orig, len);
+    for (int i = 0; i < nphys; i++) {
+        uint64_t wwid = addr + i;
+        memcpy(buf + 0x10 + 16 * i, &wwid, 8);
+    }
+    printf("New SAS address: %016llx\n", (unsigned long long)addr);
+    return mfg_update(m, 5, orig, buf, len);
+}
+
+static int do_settracer(mpt_ctl_t *m, const char *arg)
+{
+    uint8_t orig[MFG_PAGE_MAX], buf[MFG_PAGE_MAX];
+    size_t slen = strlen(arg);
+
+    if (slen == 0 || slen > 16) {
+        fprintf(stderr, "The tracer number is 1 to 16 characters\n");
+        return -1;
+    }
+    for (size_t i = 0; i < slen; i++)
+        if (!isprint((unsigned char)arg[i])) {
+            fprintf(stderr, "The tracer number must be printable ASCII\n");
+            return -1;
+        }
+    int len = mfg_read(m, 0, 0, orig);
+    if (len < 0)
+        return -1;
+    if (len < 0x4C) {
+        fprintf(stderr, "Unexpected Manufacturing page 0 length %d\n", len);
+        return -1;
+    }
+    print_mfg0(orig, len);
+    memcpy(buf, orig, len);
+    memset(buf + 0x3C, 0, 16);
+    memcpy(buf + 0x3C, arg, slen);
+    printf("New BoardTracerNumber: \"%s\"\n", arg);
+    return mfg_update(m, 0, orig, buf, len);
+}
+
+static int do_readmfg(mpt_ctl_t *m, const char *nstr, const char *filename)
+{
+    uint8_t buf[MFG_PAGE_MAX];
+    int n = atoi(nstr);
+    int len = mfg_read(m, n, 0, buf);
+    if (len < 0)
+        return -1;
+    FILE *f = fopen(filename, "wb");
+    if (!f || fwrite(buf, 1, len, f) != (size_t)len) {
+        perror(filename);
+        if (f)
+            fclose(f);
+        return -1;
+    }
+    fclose(f);
+    printf("Manufacturing page %d (%d bytes) saved to %s\n", n, len, filename);
+    return 0;
+}
+
+static int do_writemfg(mpt_ctl_t *m, const char *nstr, const char *filename)
+{
+    uint8_t orig[MFG_PAGE_MAX], buf[MFG_PAGE_MAX];
+    int n = atoi(nstr);
+
+    FILE *f = fopen(filename, "rb");
+    if (!f) {
+        perror(filename);
+        return -1;
+    }
+    int flen = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    int len = mfg_read(m, n, 0, orig);
+    if (len < 0)
+        return -1;
+    if (flen != len) {
+        fprintf(stderr, "%s is %d bytes, Manufacturing page %d is %d\n",
+                filename, flen, n, len);
+        return -1;
+    }
+    return mfg_update(m, n, orig, buf, len);
+}
+
+static int mfg_main(int argc, char **argv)
+{
+    mpt_ctl_t m;
+    int ret;
+
+    if (mpt_open(argv[1], &m) < 0)
+        return 1;
+    if (!strcmp(argv[2], "mfginfo") && argc == 3)
+        ret = do_mfginfo(&m);
+    else if (!strcmp(argv[2], "setsasaddr") && argc == 4)
+        ret = do_setsasaddr(&m, argv[3]);
+    else if (!strcmp(argv[2], "settracer") && argc == 4)
+        ret = do_settracer(&m, argv[3]);
+    else if (!strcmp(argv[2], "readmfg") && argc == 5)
+        ret = do_readmfg(&m, argv[3], argv[4]);
+    else if (!strcmp(argv[2], "writemfg") && argc == 5)
+        ret = do_writemfg(&m, argv[3], argv[4]);
+    else {
+        close(m.fd);
+        return -2;
+    }
+    close(m.fd);
+    return !!ret;
+}
+
+static int is_mfg_op(const char *op)
+{
+    return !strcmp(op, "mfginfo") || !strcmp(op, "setsasaddr") ||
+           !strcmp(op, "settracer") || !strcmp(op, "readmfg") ||
+           !strcmp(op, "writemfg");
+}
+
 static int do_unbind(lsi_dev_t *d)
 {
     return lsi_unbind_driver(d);
@@ -1860,6 +2383,19 @@ static void usage(char *argv0)
     fprintf(stderr, "    This automatically picks up VID/PID changes and\n");
     fprintf(stderr, "    rebinds the driver.\n");
     fprintf(stderr, "\n");
+    fprintf(stderr, "Through the running firmware (mpt3sas bound, like\n");
+    fprintf(stderr, "sas3flash; the IOC keeps running):\n");
+    fprintf(stderr, "  mfginfo\n");
+    fprintf(stderr, "    Show Manufacturing pages 0 and 5: board name,\n");
+    fprintf(stderr, "    assembly, tracer number and the per-phy SAS address.\n");
+    fprintf(stderr, "  setsasaddr <5xxxxxxxxxxxxxxx>\n");
+    fprintf(stderr, "    Set the SAS address (sas3flash -o -sasadd).\n");
+    fprintf(stderr, "  settracer <number>\n");
+    fprintf(stderr, "    Set the board tracer number (sas3flash -o -tracer).\n");
+    fprintf(stderr, "  readmfg <n> <page.bin> / writemfg <n> <page.bin>\n");
+    fprintf(stderr, "    Save or restore a raw Manufacturing page.\n");
+    fprintf(stderr, "  Writes save the old page to mfg<n>-<time>.bin first.\n");
+    fprintf(stderr, "\n");
     fprintf(stderr, "* Operation forcefully unbinds the kernel driver. Make\n");
     fprintf(stderr, "  sure your disks are not in use!\n");
     fprintf(stderr, "\n");
@@ -1875,6 +2411,14 @@ static void usage(char *argv0)
 int main(int argc, char **argv)
 {
     if (argc < 3) {
+        usage(argv[0]);
+        return 1;
+    }
+
+    if (is_mfg_op(argv[2])) {
+        int ret = mfg_main(argc, argv);
+        if (ret != -2)
+            return ret;
         usage(argv[0]);
         return 1;
     }

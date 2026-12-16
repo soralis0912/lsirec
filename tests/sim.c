@@ -83,6 +83,9 @@ static struct {
     int mfg_len[2];
     int mfg_refuse_write;
     int mpt_calls;
+    uint8_t rom[200 * 1024];    /* option ROM region served by FW_UPLOAD */
+    int rom_len;
+    int max_upload_chunk;
 } S;
 
 static uint32_t hw_chip_high(void);
@@ -735,6 +738,24 @@ static void mfg_init(void)
         uint64_t w = 0x5003048001b0d982ULL + i;
         memcpy(p5 + 0x10 + 16 * i, &w, 8);
     }
+    /* two chained PCI ROM images: 80 KB x86 BIOS + 112 KB UEFI */
+    memset(S.rom, 0xff, sizeof(S.rom));
+    S.rom_len = 192 * 1024 + 100;
+    for (int img = 0, off = 0; img < 2; img++) {
+        int ilen = img ? 112 * 1024 : 80 * 1024;
+        uint8_t *r = S.rom + off;
+        for (int i = 2; i < ilen; i++)
+            r[i] = (uint8_t)(i * 31 + img);
+        r[0] = 0x55; r[1] = 0xAA; r[0x18] = 0x40; r[0x19] = 0;
+        memcpy(r + 0x40, "PCIR", 4);
+        r[0x44] = 0x00; r[0x45] = 0x10; r[0x46] = 0x97; r[0x47] = 0x00;
+        r[0x50] = (ilen / 512) & 0xff; r[0x51] = (ilen / 512) >> 8;
+        r[0x54] = img ? 3 : 0;
+        r[0x55] = img ? 0x80 : 0;
+        memcpy(r + 0x100, img ? "@(#)UEFI-18.00.00.00" : "@(#)MPT3BIOS-8.37.00.00", img ? 20 : 23);
+        r[0x100 + (img ? 20 : 23)] = 0;
+        off += ilen;
+    }
     memcpy(S.mfg[0][1], S.mfg[0][0], sizeof(S.mfg[0][0]));
     memcpy(S.mfg[1][1], S.mfg[1][0], sizeof(S.mfg[1][0]));
 }
@@ -748,6 +769,29 @@ static int sim_mpt_ioctl(int fd, unsigned long req, void *arg)
     (void)fd;
     S.mpt_calls++;
     assert(req == MPT_IOCTL_COMMAND);
+    if (mf[3] == MPI2_FUNCTION_FW_UPLOAD) {
+        /* MPI 2.5 layout, as sas3flash sends it on a SAS3008 */
+        uint32_t off, len;
+        assert(c->data_sge_offset * 4 == 0x20);
+        assert(!memcmp(mf + 0x04, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 20));
+        memcpy(&off, mf + 0x18, 4);
+        memcpy(&len, mf + 0x1C, 4);
+        memset(reply, 0, c->max_reply_bytes);
+        reply[3] = MPI2_FUNCTION_FW_UPLOAD;
+        assert(c->data_in_size == len);
+        if ((int)len > S.max_upload_chunk)
+            S.max_upload_chunk = len;
+        if (mf[0] != 0x02 || off > (uint32_t)S.rom_len) {
+            status = 0x0002;                /* INVALID_FIELD */
+        } else {
+            uint32_t n = S.rom_len - off < len ? S.rom_len - off : len;
+            memcpy(c->data_in_buf_ptr, S.rom + off, n);
+            uint32_t actual = S.rom_len;
+            memcpy(reply + 0x14, &actual, 4);
+        }
+        memcpy(reply + 0x0E, &status, 2);
+        return 0;
+    }
     assert(c->data_sge_offset * 4 == MPI2_CONFIG_REQ_SIZE);
     assert(mf[3] == MPI2_FUNCTION_CONFIG);
 
@@ -872,6 +916,20 @@ static void test_mfg(void)
     CHECK(!memcmp(S.mfg[1][1], buf, 0x110), "NVRAM holds the file");
     write_file("page5.bin", buf, 0x100);
     CHECK(run("writemfg", "5", "page5.bin") != 0, "wrong-size file refused");
+
+    printf("== upload bios reads the whole region in chunks\n");
+    {
+        static uint8_t got[sizeof(S.rom)];
+        S.max_upload_chunk = 0;
+        CHECK(run("upload", "bios", "rom.bin") == 0, "upload succeeds");
+        CHECK(read_file("rom.bin", got, sizeof(got)) == (size_t)S.rom_len &&
+              !memcmp(got, S.rom, S.rom_len), "file matches the region");
+        CHECK(S.max_upload_chunk <= UPLOAD_CHUNK, "chunks <= %d (%d)",
+              UPLOAD_CHUNK, S.max_upload_chunk);
+        CHECK(run("upload", "fw", "rom.bin") != 0, "refused region reported");
+        CHECK(run("upload", "nonsense", "rom.bin") != 0, "unknown region refused");
+        assert(system("rm -f rom.bin") == 0);
+    }
 
     printf("== Without a bound driver nothing is sent\n");
     mfg_setup(0);

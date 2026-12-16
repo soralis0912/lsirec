@@ -1869,6 +1869,7 @@ struct mpt_ioctl_command {
 typedef struct {
     int fd;
     uint32_t ioc;
+    int sas3;           // MPI 2.5 (IEEE SGL, no transaction context element)
 } mpt_ctl_t;
 
 #ifdef LSIREC_SIM
@@ -1928,6 +1929,7 @@ static int mpt_open(const char *pci_id, mpt_ctl_t *m)
     if (read_sysfs_hex(pci_id, "device", &val) < 0)
         return -1;
     int sas3 = is_sas3_device(val) || is_sas35_device(val);
+    m->sas3 = sas3;
     if (mpt_find_ioc(pci_id, &m->ioc) < 0)
         return -1;
 
@@ -2296,6 +2298,203 @@ static int do_writemfg(mpt_ctl_t *m, const char *nstr, const char *filename)
     return mfg_update(m, n, orig, buf, len);
 }
 
+
+/*
+ * FW_UPLOAD: let the running firmware read a flash region back to the host,
+ * as sas3flash -ufirm / -ubios do. The firmware walks its own flash layout,
+ * so this needs no knowledge of where the regions are.
+ */
+
+#define MPI2_FUNCTION_FW_UPLOAD             0x12
+#define MPI2_FW_UPLOAD_REPLY_ACTUAL_SIZE    0x14
+#define UPLOAD_CHUNK                        (16 * 1024)    // as sas3flash
+#define UPLOAD_MAX                          (16 * 1024 * 1024)
+
+static const struct {
+    const char *name;
+    uint8_t type;
+    const char *desc;
+} upload_types[] = {
+    { "fw",       0x01, "firmware in flash" },
+    { "bios",     0x02, "option ROM region (BIOS / UEFI / FCode)" },
+    { "fwcur",    0x00, "firmware as running" },
+    { "fwbackup", 0x05, "backup firmware" },
+    { "mfg",      0x06, "manufacturing region" },
+    { "config1",  0x07, "config region 1" },
+    { "config2",  0x08, "config region 2" },
+    { "megaraid", 0x09, "MegaRAID region" },
+    { "complete", 0x0A, "whole flash, as the firmware sees it" },
+    { "cbb",      0x0B, "common boot block" },
+};
+
+// Upload one chunk. Returns the IOCStatus (0 = OK) or -1, and the image's
+// full size in *actual.
+static int mpt_upload_chunk(mpt_ctl_t *m, uint8_t type, uint32_t offset,
+                            void *buf, uint32_t len, uint32_t *actual)
+{
+    union {
+        struct mpt_ioctl_command cmd;
+        uint8_t raw[sizeof(struct mpt_ioctl_command) + 64];
+    } u;
+    uint8_t reply[64];
+
+    memset(&u, 0, sizeof(u));
+    memset(reply, 0xff, sizeof(reply));
+
+    // MPI 2.5 (SAS3): ImageOffset 0x18, ImageSize 0x1C, SGL 0x20 (this is
+    // also what sas3flash sends). MPI 2.0 (SAS2) puts a transaction context
+    // element at 0x14 instead, which moves everything down by 4.
+    uint8_t *mf = u.cmd.mf;
+    int base = m->sas3 ? 0x18 : 0x1C;
+    mf[0x00] = type;
+    mf[0x03] = MPI2_FUNCTION_FW_UPLOAD;
+    if (!m->sas3) {
+        mf[0x16] = 12;          // TCSGE DetailsLength
+        mf[0x17] = 0x00;        // TCSGE Flags: transaction context element
+    }
+    memcpy(mf + base, &offset, 4);
+    memcpy(mf + base + 4, &len, 4);
+
+    u.cmd.hdr.ioc_number = m->ioc;
+    u.cmd.timeout = 60;
+    u.cmd.reply_frame_buf_ptr = reply;
+    u.cmd.max_reply_bytes = sizeof(reply);
+    u.cmd.data_sge_offset = (base + 8) / 4;
+    u.cmd.data_in_buf_ptr = buf;
+    u.cmd.data_in_size = len;
+
+    if (mpt_ioctl(m->fd, MPT_IOCTL_COMMAND, &u.cmd) < 0) {
+        perror("FW_UPLOAD ioctl");
+        return -1;
+    }
+    uint16_t status;
+    uint32_t loginfo;
+    memcpy(&status, reply + MPI2_REPLY_IOCSTATUS, 2);
+    memcpy(&loginfo, reply + MPI2_REPLY_LOGINFO, 4);
+    if (status == 0xffff) {
+        fprintf(stderr, "FW_UPLOAD: no reply frame\n");
+        return -1;
+    }
+    status &= MPI2_IOCSTATUS_MASK;
+    memcpy(actual, reply + MPI2_FW_UPLOAD_REPLY_ACTUAL_SIZE, 4);
+    if (status)
+        fprintf(stderr, "FW_UPLOAD type 0x%02x offset 0x%x: IOCStatus 0x%04x, "
+                "LogInfo 0x%08x\n", type, offset, status, loginfo);
+    return status;
+}
+
+// Upload a whole image. Returns its size, or -1.
+static int mpt_upload(mpt_ctl_t *m, uint8_t type, uint8_t **out)
+{
+    uint8_t *buf = NULL;
+    uint32_t size = UPLOAD_CHUNK, offset = 0;
+
+    while (offset < size) {
+        uint32_t actual = 0, len = size - offset;
+        if (len > UPLOAD_CHUNK)
+            len = UPLOAD_CHUNK;
+        uint8_t *nb = realloc(buf, size);
+        if (!nb) {
+            free(buf);
+            return -1;
+        }
+        buf = nb;
+        if (mpt_upload_chunk(m, type, offset, buf + offset, len, &actual)) {
+            free(buf);
+            return -1;
+        }
+        if (offset == 0) {
+            if (actual == 0 || actual > UPLOAD_MAX) {
+                fprintf(stderr, "FW_UPLOAD type 0x%02x: firmware reports "
+                        "image size %u\n", type, actual);
+                free(buf);
+                return -1;
+            }
+            size = actual;
+            if ((nb = realloc(buf, size)) == NULL) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+            if (len > size)
+                len = size;
+        }
+        offset += len;
+    }
+    *out = buf;
+    return size;
+}
+
+// List the images of a PCI expansion ROM chain (legacy BIOS, UEFI, FCode).
+static void print_rom_images(const uint8_t *p, int len)
+{
+    static const char *code_types[] = { "x86 BIOS", "Open Firmware",
+                                        "HP PA-RISC", "UEFI" };
+    int off = 0, n = 0;
+
+    while (off + 0x1A <= len && p[off] == 0x55 && p[off + 1] == 0xAA) {
+        int pcir = off + (p[off + 0x18] | p[off + 0x19] << 8);
+        if (pcir + 0x18 > len || memcmp(p + pcir, "PCIR", 4))
+            break;
+        int ilen = (p[pcir + 0x10] | p[pcir + 0x11] << 8) * 512;
+        int code = p[pcir + 0x14];
+        uint16_t vid = p[pcir + 4] | p[pcir + 5] << 8;
+        uint16_t did = p[pcir + 6] | p[pcir + 7] << 8;
+        printf("  image %d at 0x%05x: %6d bytes, %s, PCI %04x:%04x", n, off,
+               ilen, code < 4 ? code_types[code] : "unknown", vid, did);
+        // Version strings like "@(#)MPT3BIOS-8.37.00.00"
+        for (int i = off; i + 4 < off + ilen && i + 4 < len; i++)
+            if (!memcmp(p + i, "@(#)", 4)) {
+                printf(", ");
+                for (int j = i + 4; j < len && j < i + 40 && isprint(p[j]); j++)
+                    putchar(p[j]);
+                break;
+            }
+        printf("\n");
+        n++;
+        if (ilen == 0 || (p[pcir + 0x15] & 0x80))
+            break;
+        off += ilen;
+    }
+    if (n == 0)
+        printf("  no PCI option ROM image found (region empty?)\n");
+}
+
+static int do_upload(mpt_ctl_t *m, const char *what, const char *filename)
+{
+    int t = -1;
+    for (size_t i = 0; i < sizeof(upload_types) / sizeof(upload_types[0]); i++)
+        if (!strcmp(what, upload_types[i].name))
+            t = i;
+    if (t < 0) {
+        fprintf(stderr, "Unknown region '%s'. Choose one of:\n", what);
+        for (size_t i = 0; i < sizeof(upload_types) / sizeof(upload_types[0]); i++)
+            fprintf(stderr, "  %-9s %s\n", upload_types[i].name,
+                    upload_types[i].desc);
+        return -1;
+    }
+
+    uint8_t *buf;
+    int len = mpt_upload(m, upload_types[t].type, &buf);
+    if (len < 0)
+        return -1;
+    FILE *f = fopen(filename, "wb");
+    if (!f || fwrite(buf, 1, len, f) != (size_t)len) {
+        perror(filename);
+        if (f)
+            fclose(f);
+        free(buf);
+        return -1;
+    }
+    fclose(f);
+    printf("Uploaded %s (%s, %d bytes) to %s\n", upload_types[t].name,
+           upload_types[t].desc, len, filename);
+    if (upload_types[t].type == 0x02)
+        print_rom_images(buf, len);
+    free(buf);
+    return 0;
+}
+
 static int mfg_main(int argc, char **argv)
 {
     mpt_ctl_t m;
@@ -2309,6 +2508,8 @@ static int mfg_main(int argc, char **argv)
         ret = do_setsasaddr(&m, argv[3]);
     else if (!strcmp(argv[2], "settracer") && argc == 4)
         ret = do_settracer(&m, argv[3]);
+    else if (!strcmp(argv[2], "upload") && argc == 5)
+        ret = do_upload(&m, argv[3], argv[4]);
     else if (!strcmp(argv[2], "readmfg") && argc == 5)
         ret = do_readmfg(&m, argv[3], argv[4]);
     else if (!strcmp(argv[2], "writemfg") && argc == 5)
@@ -2325,7 +2526,7 @@ static int is_mfg_op(const char *op)
 {
     return !strcmp(op, "mfginfo") || !strcmp(op, "setsasaddr") ||
            !strcmp(op, "settracer") || !strcmp(op, "readmfg") ||
-           !strcmp(op, "writemfg");
+           !strcmp(op, "writemfg") || !strcmp(op, "upload");
 }
 
 static int do_unbind(lsi_dev_t *d)
@@ -2392,6 +2593,11 @@ static void usage(char *argv0)
     fprintf(stderr, "    Set the SAS address (sas3flash -o -sasadd).\n");
     fprintf(stderr, "  settracer <number>\n");
     fprintf(stderr, "    Set the board tracer number (sas3flash -o -tracer).\n");
+    fprintf(stderr, "  upload <region> <file>\n");
+    fprintf(stderr, "    Have the firmware read a flash region back (sas3flash\n");
+    fprintf(stderr, "    -ufirm / -ubios). Regions: fw, bios, fwcur, fwbackup,\n");
+    fprintf(stderr, "    mfg, config1, config2, megaraid, complete, cbb.\n");
+    fprintf(stderr, "    bios also lists the option ROM images.\n");
     fprintf(stderr, "  readmfg <n> <page.bin> / writemfg <n> <page.bin>\n");
     fprintf(stderr, "    Save or restore a raw Manufacturing page.\n");
     fprintf(stderr, "  Writes save the old page to mfg<n>-<time>.bin first.\n");
